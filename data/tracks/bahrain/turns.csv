@@ -1,0 +1,16 @@
+turn,distance_m,type,direction,radius_m,angle_degrees,length_m,slope_percent
+1,705,slow,right,24,137,120,-1.0
+2,805,medium,left,62,59,100,0.8
+3,920,fast,right,170,23,100,3.1
+4,1505,slow,right,41,134,190,-0.1
+5,1780,fast,right,140,8,30,-0.9
+6,1875,medium,right,80,46,85,-1.8
+7,1965,fast,left,121,55,165,-3.5
+8,2225,slow,right,24,160,185,-0.1
+9,2600,fast,left,86,49,125,-2.2
+10,2695,slow,left,25,133,115,-1.1
+11,3470,medium,left,58,159,315,2.6
+12,3880,fast,right,135,90,265,1.5
+13,4095,medium,right,63,126,215,-1.9
+14,4900,slow,right,47,91,130,-1.7
+15,4990,fast,right,107,35,105,-2.0

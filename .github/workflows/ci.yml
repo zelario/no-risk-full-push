@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: ${{ matrix.area }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false # one broken area does not hide the others
+      matrix:
+        include:
+          - area: Data files
+            tests: test_data.py
+          - area: Setup engine
+            tests: test_interpolator.py
+          - area: Telemetry
+            tests: test_telemetry.py test_lap_analysis.py
+          - area: Race engineer
+            tests: test_engineer.py test_added_tracks.py test_radio.py
+          - area: Server and security
+            tests: test_server.py
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install packages
+        # httpx is only needed by the tests. They use a fake Gemini client, so no key is needed.
+        run: pip install -r requirements.txt httpx==0.28.1
+      - name: Test
+        run: |
+          for file in ${{ matrix.tests }}; do files="$files src/tests/$file"; done
+          python -m unittest -v $files
+
+  interface:
+    name: Interface
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src/frontend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: src/frontend/package-lock.json
+      - name: Install packages
+        run: npm ci
+      - name: Check types
+        run: npm run check
+      - name: Build
+        run: npm run build

@@ -1,0 +1,9 @@
+.env
+.claude/
+__pycache__/
+node_modules/
+src/frontend/dist/
+data/my_tracks.json
+data/my_setups.json
+data/radio_settings.json
+desktop.ini
