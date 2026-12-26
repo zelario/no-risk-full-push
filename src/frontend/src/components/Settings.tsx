@@ -1,5 +1,12 @@
 import { useEffect, useState } from "react";
 import {
+  ACCENT_PRESETS,
+  applyAccent,
+  describeActiveAccent,
+  loadSavedAccent,
+  type AccentChoice,
+} from "../accent";
+import {
   ENGINEER_ERRORS,
   bindRadioButton,
   getRadio,
@@ -37,11 +44,20 @@ type Props = {
   engineerKey: EngineerKey;
   engineerOn: boolean;
   onEngineer: (on: boolean) => void;
+  teamKey: string | null;
+  teamColor: string | null;
 };
 
 /** The button in the corner, with the choices this PC remembers. index.html picks the first theme from the system. */
-export function Settings({ engineerKey, engineerOn, onEngineer }: Props) {
+export function Settings({
+  engineerKey,
+  engineerOn,
+  onEngineer,
+  teamKey,
+  teamColor,
+}: Props) {
   const [theme, setTheme] = useState(document.documentElement.dataset.theme);
+  const [accent, setAccent] = useState<AccentChoice>(loadSavedAccent);
   const [radio, setRadio] = useState<RadioSettings | null>(null);
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [binding, setBinding] = useState(false);
@@ -70,15 +86,25 @@ export function Settings({ engineerKey, engineerOn, onEngineer }: Props) {
     loadRadio();
   }, []);
 
+  useEffect(() => {
+    applyAccent(accent, theme, teamKey, teamColor);
+  }, [accent, theme, teamKey, teamColor]);
+
   function switchTheme() {
     const next = theme === "dark" ? "light" : "dark";
     const apply = () => {
       document.documentElement.dataset.theme = next;
+      applyAccent(accent, next, teamKey, teamColor);
     };
     localStorage.setItem("theme", next);
     setTheme(next);
     if (document.startViewTransition) document.startViewTransition(apply);
     else apply();
+  }
+
+  function chooseAccent(next: AccentChoice) {
+    localStorage.setItem("accent", next);
+    setAccent(next);
   }
 
   async function updateRadio(patch: Partial<RadioSettings>) {
@@ -107,6 +133,8 @@ export function Settings({ engineerKey, engineerOn, onEngineer }: Props) {
     }
   }
 
+  const activeAccentLabel = describeActiveAccent(accent, teamKey, teamColor);
+
   return (
     <>
       <button
@@ -132,6 +160,41 @@ export function Settings({ engineerKey, engineerOn, onEngineer }: Props) {
           checked={theme === "dark"}
           onChange={switchTheme}
         />
+        <div className="accent-settings">
+          <div className="accent-head">
+            <span>Accent colour</span>
+            <small>{activeAccentLabel}</small>
+          </div>
+          <div
+            className="accent-swatches"
+            role="radiogroup"
+            aria-label="Accent colour"
+          >
+            <button
+              type="button"
+              role="radio"
+              aria-checked={accent === "auto"}
+              className="accent-auto"
+              onClick={() => chooseAccent("auto")}
+              title="Match the F1 team you are driving"
+            >
+              Auto
+            </button>
+            {ACCENT_PRESETS.map((preset) => (
+              <button
+                key={preset.key}
+                type="button"
+                role="radio"
+                aria-checked={accent === preset.key}
+                aria-label={preset.label}
+                title={preset.label}
+                className="accent-swatch"
+                style={{ "--swatch": preset.swatch }}
+                onClick={() => chooseAccent(preset.key)}
+              />
+            ))}
+          </div>
+        </div>
         <Switch
           label="Engineer"
           note={keyProblem}

@@ -8,12 +8,17 @@ from src.data_loader import load_tracks
 from src.telemetry import (
     CAR_DAMAGE_SIZE,
     CAR_SETUP,
+    CAR_STATUS_PREFIX,
+    CAR_STATUS_TAIL,
     CAR_TELEMETRY_SIZE,
     CAR_TELEMETRY_START,
     HEADER,
     LAP_DATA,
     MOTION_EX,
+    SESSION_SAFETY_CAR_OFFSET,
     SESSION_START,
+    WEATHER_FORECAST_COUNT_OFFSET,
+    WEATHER_FORECAST_SAMPLE,
     TelemetryReader,
     identify_track,
     start_listening,
@@ -48,23 +53,100 @@ def session(
     track=2,
     formula=13,
     uid=1,
+    total_laps=20,
+    safety_car=0,
+    forecast: list[tuple[int, int, int, int]] | None = None,
 ) -> bytes:
-    return make_packet(
-        packet_format,
+    start = SESSION_START.pack(
+        weather, 30, 25, total_laps, length, session_type, track, formula
+    )
+    if forecast is None and safety_car == 0:
+        return make_packet(packet_format, 1, start, uid)
+    body = bytearray(
+        WEATHER_FORECAST_COUNT_OFFSET + 1 + 64 * WEATHER_FORECAST_SAMPLE.size
+    )
+    body[: len(start)] = start
+    body[SESSION_SAFETY_CAR_OFFSET] = safety_car
+    samples = forecast or []
+    body[WEATHER_FORECAST_COUNT_OFFSET] = len(samples)
+    offset = WEATHER_FORECAST_COUNT_OFFSET + 1
+    for index, (s_type, mins, s_weather, rain_pct) in enumerate(samples):
+        WEATHER_FORECAST_SAMPLE.pack_into(
+            body,
+            offset + index * WEATHER_FORECAST_SAMPLE.size,
+            s_type,
+            mins,
+            s_weather,
+            30,
+            2,
+            24,
+            2,
+            rain_pct,
+        )
+    return make_packet(packet_format, 1, bytes(body), uid)
+
+
+def car_status(
+    store_j: float,
+    deploy_mode: int = 1,
+    harvested_j: float = 800_000.0,
+    deployed_j: float = 600_000.0,
+    visual_compound: int = 17,
+    tyre_age: int = 4,
+    packet_format: int = 2025,
+    harvested_mguh_j: float = 0.0,
+    mguk_power_w: float = 120_000.0,
+    harvest_limit_j: float = 8_000_000.0,
+) -> bytes:
+    stride = 55 if packet_format == 2025 else 59
+    prefix = CAR_STATUS_PREFIX.pack(
+        0,
+        0,
         1,
-        SESSION_START.pack(weather, 30, 25, 5, length, session_type, track, formula),
-        uid,
+        56,
+        0,
+        20.0,
+        110.0,
+        15.0,
+        12500,
+        4000,
+        8,
+        0,
+        0,
+        visual_compound,
+        visual_compound,
+        tyre_age,
+        0,
+        600_000.0,
+        mguk_power_w,
+        store_j,
+        deploy_mode,
+        harvested_j,
+        harvested_mguh_j,
+    )
+    if stride == 59:
+        extra = struct.pack("<f", harvest_limit_j)
+    else:
+        extra = bytes(stride - CAR_STATUS_PREFIX.size - CAR_STATUS_TAIL.size)
+    tail = CAR_STATUS_TAIL.pack(deployed_j, 0)
+    return make_packet(
+        packet_format, 7, for_player(packet_format, prefix + extra + tail, stride)
     )
 
 
 def lap(
-    number: int, distance: float, last_ms: int = 0, packet_format: int = 2026
+    number: int,
+    distance: float,
+    last_ms: int = 0,
+    packet_format: int = 2026,
+    delta_front_ms: int = 0,
+    car_position: int = 1,
 ) -> bytes:
     values = (
         [last_ms, round(max(distance, 0) * 20)]
-        + [0] * 8
+        + [0, 0, 0, 0, delta_front_ms % 60_000, delta_front_ms // 60_000, 0, 0]
         + [distance, 0.0, 0.0]
-        + [1, number]
+        + [car_position, number]
         + [0] * 10
         + [1, 2]
         + [0] * 6
@@ -127,7 +209,7 @@ def car_telemetry(
         95,
         96,
         101,
-        102
+        102,
     )
     return make_packet(
         packet_format,
@@ -153,6 +235,26 @@ def damage(wear: float) -> bytes:
     )
 
 
+def event(code: bytes, packet_format: int = 2026) -> bytes:
+    return make_packet(packet_format, 3, code.ljust(16, b"\0"))
+
+
+def participants(
+    team_id: int,
+    colours: list[tuple[int, int, int]] | None = None,
+    packet_format: int = 2025,
+) -> bytes:
+    car = bytearray(57)
+    car[3] = team_id
+    rgb_list = colours or []
+    car[44] = len(rgb_list)
+    for idx, (red, green, blue) in enumerate(rgb_list[:4]):
+        car[45 + idx * 3 : 48 + idx * 3] = bytes((red, green, blue))
+    return make_packet(
+        packet_format, 4, bytes([20]) + for_player(packet_format, bytes(car), 57)
+    )
+
+
 class PacketSizeTest(unittest.TestCase):
     def test_sizes_match_the_specification(self):
         self.assertEqual(HEADER.size, 29)
@@ -166,6 +268,13 @@ class PacketSizeTest(unittest.TestCase):
         )
         self.assertEqual(len(damage(1)), 1133)
         self.assertEqual(len(motion(0, 0)), 273)
+        self.assertEqual(
+            [
+                len(car_status(2_000_000, packet_format=2025)),
+                len(car_status(2_000_000, packet_format=2026)),
+            ],
+            [1239, 1445],
+        )
 
 
 class ReaderTest(unittest.TestCase):
@@ -439,6 +548,810 @@ class ReaderTest(unittest.TestCase):
                 asyncio.run(start_listening(self.reader, other_app.getsockname()[1]))
             )
         self.assertFalse(self.reader.listening)
+
+    def test_race_state_tracks_ers_weather_tyres_prediction_and_turn_wear(self):
+        # Time trial keeps race state None.
+        self.reader.read_packet(
+            session(packet_format=2025, session_type=18, length=5543, uid=10)
+        )
+        self.assertIsNone(self.reader.get_state(True).race)
+
+        # Race session with weather forecast and 20 total laps.
+        self.reader.read_packet(
+            session(
+                packet_format=2025,
+                session_type=15,
+                length=5543,
+                total_laps=20,
+                uid=1,
+                forecast=[
+                    (15, 0, 1, 10),
+                    (15, 10, 3, 65),
+                    (15, 20, 4, 90),
+                ],
+            )
+        )
+        self.reader.read_packet(
+            car_status(
+                store_j=2_800_000.0,
+                deploy_mode=2,
+                harvested_j=1_000_000.0,
+                deployed_j=1_200_000.0,
+                visual_compound=17,
+                tyre_age=3,
+                packet_format=2025,
+            )
+        )
+
+        # Drive 4 clean laps with gradually increasing wear and lap times.
+        lap_times_ms = [92000, 92200, 92400, 92600]
+        for lap_num, last_ms in enumerate(lap_times_ms, start=1):
+            base_wear = (lap_num - 1) * 5.0
+            for distance in range(0, 5543, 50):
+                progress_wear = base_wear + (distance / 5543) * 5.0
+                self.reader.read_packet(damage(progress_wear / 2))
+                self.reader.read_packet(
+                    lap(lap_num, distance, last_ms=last_ms, packet_format=2025)
+                )
+                self.reader.read_packet(motion(4.0, 3.0))
+                self.reader.read_packet(
+                    car_telemetry(150, 1.0, 0.5, 0.0, packet_format=2025)
+                )
+            if lap_num == 1:
+                self.reader.read_packet(car_status(2_400_000.0, packet_format=2025))
+        self.reader.read_packet(lap(5, 10, last_ms=92600, packet_format=2025))
+
+        race = self.reader.get_state(True).race
+        self.assertIsNotNone(race)
+        self.assertEqual((race.current_lap, race.total_laps), (5, 20))
+        self.assertEqual(len(race.rain_forecast), 3)
+        self.assertEqual(race.rain_forecast[1].rain_percent, 65)
+        self.assertEqual(race.ers.store_percent, 60.0)
+        self.assertEqual(race.tyres.compound, "medium")
+        self.assertGreater(race.tyres.max_wear_percent, 18.0)
+        self.assertEqual(len(race.lap_history), 4)
+        self.assertGreater(len(race.turn_metrics), 0)
+        self.assertTrue(any((m.wear_delta_percent or 0) > 0 for m in race.turn_metrics))
+
+    def test_car_status_parses_2026_format(self):
+        self.reader.read_packet(
+            session(packet_format=2026, session_type=15, total_laps=15, uid=1)
+        )
+        self.reader.read_packet(
+            car_status(
+                store_j=3_200_000.0,
+                deploy_mode=3,
+                harvested_j=5_200_000.0,
+                deployed_j=4_800_000.0,
+                visual_compound=16,
+                tyre_age=1,
+                packet_format=2026,
+            )
+        )
+        race = self.reader.get_state(True).race
+        self.assertEqual(race.ers.version, "f1_26")
+        self.assertEqual(race.ers.store_percent, 80.0)
+        self.assertEqual(race.ers.deploy_mode, "boost")
+        self.assertEqual(race.ers.harvested_mj, 5.2)
+        self.assertEqual(race.ers.deployed_mj, 4.8)
+        self.assertEqual(race.ers.harvest_limit_mj, 8.0)
+        self.assertEqual(race.tyres, None)  # no damage packet yet
+
+    def test_f1_26_tracks_real_clipping_distance_and_overtake_gap(self):
+        # Silverstone (track=7, length=5891) in F1 26 race mode
+        self.reader.read_packet(
+            session(
+                packet_format=2026,
+                session_type=15,
+                track=7,
+                length=5891,
+                formula=13,
+                total_laps=20,
+                uid=1,
+            )
+        )
+        # Drive a straight at 240 km/h full throttle while battery drops to 1% (clipping for 150m).
+        for step, distance in enumerate(range(100, 350, 25)):
+            self.reader.read_packet(
+                lap(1, distance, packet_format=2026, delta_front_ms=750, car_position=2)
+            )
+            store = 2_000_000.0 if step < 3 else 40_000.0  # drops to 1% at step 3
+            self.reader.read_packet(
+                car_status(
+                    store_j=store,
+                    deploy_mode=3,
+                    harvested_j=6_400_000.0,
+                    deployed_j=6_600_000.0,
+                    packet_format=2026,
+                    mguk_power_w=350_000.0 if step < 3 else 0.0,
+                )
+            )
+            self.reader.read_packet(
+                car_telemetry(240, 1.0, 0.0, 0.0, packet_format=2026)
+            )
+
+        live_race = self.reader.get_state(True).race
+        self.assertEqual(live_race.ers.track_profile, "energy_starved")
+        self.assertTrue(live_race.ers.clipping_now)
+        self.assertEqual(live_race.ers.action, "save")
+        self.assertAlmostEqual(live_race.ers.delta_to_car_ahead_s, 0.75, places=2)
+        self.assertTrue(live_race.ers.in_attack_window)
+
+        # Cross finish line into lap 2 with recovered battery: completed-lap clipping distance stays recorded.
+        self.reader.read_packet(
+            car_status(
+                store_j=1_800_000.0,
+                deploy_mode=1,
+                harvested_j=0.0,  # simulates CarStatus resetting before LapData increments
+                deployed_j=0.0,
+                packet_format=2026,
+            )
+        )
+        self.reader.read_packet(
+            lap(
+                2,
+                10,
+                last_ms=91000,
+                packet_format=2026,
+                delta_front_ms=1400,
+                car_position=2,
+            )
+        )
+        next_race = self.reader.get_state(True).race
+        self.assertFalse(next_race.ers.clipping_now)
+        self.assertGreaterEqual(next_race.ers.clipping_distance_last_lap_m, 150)
+        self.assertEqual(next_race.ers.harvested_last_lap_mj, 6.4)
+        self.assertEqual(next_race.ers.deployed_last_lap_mj, 6.6)
+        self.assertEqual(next_race.ers.action, "save")
+        self.assertFalse(next_race.ers.in_attack_window)
+        self.assertGreater(len(next_race.ers.last_lap_trace), 0)
+        self.assertTrue(any(point.clipping for point in next_race.ers.last_lap_trace))
+
+    def test_f1_25_tracks_mguk_mguh_split_and_ceiling_waste(self):
+        # Bahrain (track=3, length=5412) in F1 25 race mode
+        self.reader.read_packet(
+            session(
+                packet_format=2025,
+                session_type=15,
+                track=3,
+                length=5412,
+                formula=0,
+                total_laps=20,
+                uid=1,
+            )
+        )
+        self.reader.read_packet(lap(1, 500, packet_format=2025))
+        self.reader.read_packet(
+            car_status(
+                store_j=4_000_000.0,  # 100% full
+                deploy_mode=1,
+                harvested_j=1_400_000.0,
+                harvested_mguh_j=900_000.0,
+                deployed_j=1_100_000.0,
+                packet_format=2025,
+            )
+        )
+        # Braking while at 100% store flags ceiling waste.
+        self.reader.read_packet(car_telemetry(180, 0.0, 0.0, 0.9, packet_format=2025))
+        # Complete lap 1 at 72% store -> hit_ceiling_last_lap triggers Push.
+        self.reader.read_packet(
+            car_status(
+                store_j=2_880_000.0,
+                deploy_mode=1,
+                harvested_j=1_500_000.0,
+                harvested_mguh_j=1_100_000.0,
+                deployed_j=1_400_000.0,
+                packet_format=2025,
+            )
+        )
+        self.reader.read_packet(lap(2, 10, last_ms=93000, packet_format=2025))
+        race = self.reader.get_state(True).race
+        self.assertEqual(race.ers.version, "f1_25")
+        self.assertEqual(race.ers.track_profile, "energy_rich")
+        self.assertEqual(race.ers.harvested_mguk_mj, 1.5)
+        self.assertEqual(race.ers.harvested_mguh_mj, 1.1)
+        self.assertTrue(race.ers.hit_ceiling_last_lap)
+        self.assertEqual(race.ers.action, "push")
+        self.assertEqual(len(race.ers.lap_history), 1)
+        self.assertTrue(race.ers.lap_history[0].hit_ceiling)
+
+    def test_practice_and_qualifying_keep_race_state_none_while_sprint_enables_it(self):
+        # Practice (1) and Qualifying (5) must keep the TT/Setup view (race=None).
+        for non_race_type in (1, 5, 8, 18):
+            self.reader.read_packet(
+                session(
+                    packet_format=2026,
+                    session_type=non_race_type,
+                    uid=non_race_type + 1,
+                )
+            )
+            self.assertIsNone(self.reader.get_state(True).race)
+
+        # Sprint / Race 2 (16) enables Race Hub.
+        self.reader.read_packet(session(packet_format=2026, session_type=16, uid=50))
+        self.assertIsNotNone(self.reader.get_state(True).race)
+
+    def test_pit_stop_isolates_new_stint_wear_rate_and_flashback_deduplicates_laps(
+        self,
+    ):
+        self.reader.read_packet(
+            session(
+                packet_format=2025, session_type=15, length=5543, total_laps=20, uid=1
+            )
+        )
+        # Stint 1: 2 high-wear laps (8%/lap).
+        for lap_num in (1, 2):
+            start_wear = (lap_num - 1) * 8.0
+            for distance in range(0, 5543, 100):
+                wear = start_wear + (distance / 5543) * 8.0
+                self.reader.read_packet(damage(wear / 2))
+                self.reader.read_packet(
+                    lap(lap_num, distance, last_ms=92000, packet_format=2025)
+                )
+                self.reader.read_packet(motion(4.0, 3.0))
+                self.reader.read_packet(
+                    car_telemetry(150, 1.0, 0.5, 0.0, packet_format=2025)
+                )
+        self.reader.read_packet(lap(3, 10, last_ms=92000, packet_format=2025))
+        stint1 = self.reader.get_state(True).race
+        self.assertEqual(len(stint1.lap_history), 2)
+        self.assertGreater(stint1.tyres.wear_per_lap_percent, 7.0)
+
+        # Flashback to lap 2: removes old lap 2 entry so re-running lap 2 never duplicates it.
+        self.reader.read_packet(lap(2, 500, last_ms=92000, packet_format=2025))
+        self.assertEqual(
+            [item.lap_number for item in self.reader.get_state(True).race.lap_history],
+            [1],
+        )
+        self.reader.read_packet(lap(3, 10, last_ms=92100, packet_format=2025))
+        self.assertEqual(
+            [item.lap_number for item in self.reader.get_state(True).race.lap_history],
+            [1, 2],
+        )
+
+        # Pit stop on lap 3: wear drops from ~16% to 1%, starting stint 2 with no stale wear_rate.
+        self.reader.read_packet(damage(0.5))
+        self.reader.read_packet(lap(4, 10, last_ms=112000, packet_format=2025))
+        stint2 = self.reader.get_state(True).race
+        self.assertEqual(stint2.lap_history[-1].stint, 2)
+        self.assertIsNone(stint2.tyres.wear_per_lap_percent)
+
+    def test_status_before_session_still_resolves_f1_26_deploy_mode(self):
+        # Packet 7 arrives before Packet 1: deploy_mode_code=3 must still resolve to "boost".
+        self.reader.read_packet(
+            car_status(store_j=2_400_000.0, deploy_mode=3, packet_format=2026)
+        )
+        self.reader.read_packet(
+            session(
+                packet_format=2026, session_type=15, formula=13, total_laps=20, uid=1
+            )
+        )
+        race = self.reader.get_state(True).race
+        self.assertEqual(race.ers.version, "f1_26")
+        self.assertEqual(race.ers.deploy_mode, "boost")
+
+    def test_participants_extracts_team_key_and_custom_livery_colour(self):
+        self.assertEqual(len(participants(8, packet_format=2025)), 1284)
+        self.reader.read_packet(
+            participants(8, colours=[(20, 20, 20), (255, 128, 0)], packet_format=2025)
+        )
+        state = self.reader.get_state(True)
+        self.assertEqual(state.team_key, "mclaren")
+        self.assertEqual(state.team_color, "#ff8000")
+
+        # Unknown custom team (My Team = 104) falls back to its saturated livery RGB.
+        self.reader.read_packet(
+            participants(104, colours=[(18, 18, 18), (0, 210, 190)], packet_format=2026)
+        )
+        custom_state = self.reader.get_state(True)
+        self.assertIsNone(custom_state.team_key)
+        self.assertEqual(custom_state.team_color, "#00d2be")
+
+    def test_vsc_and_sc_preserve_clean_wear_rate_and_ers_baseline(self):
+        self.reader.read_packet(
+            session(
+                packet_format=2026,
+                session_type=15,
+                track=7,
+                length=5891,
+                formula=13,
+                total_laps=20,
+                uid=1,
+            )
+        )
+        # 2 clean green-flag laps with 6%/lap wear and 7.2 MJ harvest.
+        for lap_num in (1, 2):
+            base_wear = (lap_num - 1) * 6.0
+            for distance in range(0, 5891, 200):
+                wear = base_wear + (distance / 5891) * 6.0
+                self.reader.read_packet(damage(wear / 2))
+                self.reader.read_packet(
+                    car_status(
+                        store_j=2_000_000.0,
+                        deploy_mode=1,
+                        harvested_j=7_200_000.0,
+                        deployed_j=7_100_000.0,
+                        visual_compound=17,
+                        packet_format=2026,
+                    )
+                )
+                self.reader.read_packet(
+                    lap(
+                        lap_num,
+                        distance,
+                        last_ms=90000,
+                        packet_format=2026,
+                        delta_front_ms=500,
+                        car_position=2,
+                    )
+                )
+                self.reader.read_packet(motion(4.0, 3.0))
+                self.reader.read_packet(
+                    car_telemetry(220, 1.0, 0.2, 0.0, packet_format=2026)
+                )
+        self.reader.read_packet(
+            lap(
+                3,
+                10,
+                last_ms=90100,
+                packet_format=2026,
+                delta_front_ms=500,
+                car_position=2,
+            )
+        )
+        green = self.reader.get_state(True).race
+        self.assertAlmostEqual(green.tyres.wear_per_lap_percent, 6.0, delta=0.5)
+        self.assertEqual(green.ers.harvested_last_lap_mj, 7.2)
+
+        # Deploy Safety Car on Lap 3 and 4: slow laps (1%/lap wear, 1.8 MJ harvest, 0.4s gap).
+        self.reader.read_packet(
+            session(
+                packet_format=2026,
+                session_type=15,
+                track=7,
+                length=5891,
+                formula=13,
+                total_laps=20,
+                safety_car=1,
+                uid=1,
+            )
+        )
+        for lap_num in (3, 4):
+            base_wear = 12.0 + (lap_num - 3) * 1.0
+            for distance in range(0, 5891, 300):
+                wear = base_wear + (distance / 5891) * 1.0
+                self.reader.read_packet(damage(wear / 2))
+                self.reader.read_packet(
+                    car_status(
+                        store_j=2_200_000.0,
+                        deploy_mode=1,
+                        harvested_j=1_800_000.0,
+                        deployed_j=1_000_000.0,
+                        visual_compound=17,
+                        packet_format=2026,
+                    )
+                )
+                self.reader.read_packet(
+                    lap(
+                        lap_num,
+                        distance,
+                        last_ms=135000,
+                        packet_format=2026,
+                        delta_front_ms=400,
+                        car_position=2,
+                    )
+                )
+                self.reader.read_packet(motion(2.0, 2.0))
+                self.reader.read_packet(
+                    car_telemetry(110, 0.4, 0.2, 0.0, packet_format=2026)
+                )
+        self.reader.read_packet(
+            lap(
+                5,
+                10,
+                last_ms=136000,
+                packet_format=2026,
+                delta_front_ms=400,
+                car_position=2,
+            )
+        )
+        under_sc = self.reader.get_state(True).race
+        self.assertEqual(under_sc.safety_car, "sc")
+        self.assertFalse(under_sc.ers.in_attack_window)
+        self.assertEqual(under_sc.ers.action, "save")
+        # Clean pre-SC wear rate and completed-lap ERS baseline must remain intact.
+        self.assertAlmostEqual(under_sc.tyres.wear_per_lap_percent, 6.0, delta=0.5)
+        self.assertEqual(under_sc.ers.harvested_last_lap_mj, 7.2)
+        self.assertFalse(under_sc.lap_history[-1].is_clean)
+
+    def test_red_flag_marks_interrupted_and_restart_laps_and_detects_compound_change(
+        self,
+    ):
+        self.reader.read_packet(
+            session(
+                packet_format=2026,
+                session_type=15,
+                track=3,
+                length=5412,
+                formula=13,
+                total_laps=20,
+                uid=1,
+            )
+        )
+        # Lap 1 on Medium tyres with low wear (3%).
+        self.reader.read_packet(damage(1.5))
+        self.reader.read_packet(
+            car_status(2_400_000.0, visual_compound=17, packet_format=2026)
+        )
+        self.reader.read_packet(lap(1, 500, packet_format=2026))
+        self.reader.read_packet(car_telemetry(200, 1.0, 0.0, 0.0, packet_format=2026))
+        self.reader.read_packet(lap(2, 10, last_ms=93000, packet_format=2026))
+        self.assertEqual(self.reader.get_state(True).race.lap_history[0].stint, 1)
+
+        # Red Flag thrown on Lap 2 -> badge switches to red_flag.
+        self.reader.read_packet(event(b"RDFL", packet_format=2026))
+        rf_state = self.reader.get_state(True).race
+        self.assertEqual(rf_state.safety_car, "red_flag")
+        self.assertFalse(rf_state.ers.in_attack_window)
+
+        # Driver swaps to Soft tyres (visual_compound=16) with only 2% wear drop (< 5% threshold).
+        self.reader.read_packet(damage(0.5))
+        self.reader.read_packet(
+            car_status(3_600_000.0, visual_compound=16, packet_format=2026)
+        )
+        # Lap 2 finishes (interrupted -> dirty, new stint because compound changed to Soft).
+        self.reader.read_packet(lap(3, 10, last_ms=140000, packet_format=2026))
+        # Lights out on Lap 3 standing restart -> clears red_flag, marks Lap 3 dirty.
+        self.reader.read_packet(event(b"LGOT", packet_format=2026))
+        self.assertEqual(self.reader.get_state(True).race.safety_car, "none")
+        self.reader.read_packet(lap(4, 10, last_ms=98000, packet_format=2026))
+        # Lap 4 is the first clean green-flag lap of Stint 2.
+        self.reader.read_packet(lap(5, 10, last_ms=91200, packet_format=2026))
+
+        laps = self.reader.get_state(True).race.lap_history
+        self.assertEqual(laps[1].stint, 2)
+        self.assertFalse(laps[1].is_clean)  # Red Flag interrupted lap
+        self.assertFalse(laps[2].is_clean)  # Standing restart lap after LGOT
+        self.assertTrue(laps[3].is_clean)  # First clean racing lap after restart
+
+    def test_red_flag_stays_active_while_driving_to_pits_and_clears_only_after_stop(
+        self,
+    ):
+        self.reader.read_packet(
+            session(
+                packet_format=2026,
+                session_type=15,
+                track=7,
+                length=5891,
+                formula=13,
+                total_laps=20,
+                uid=1,
+            )
+        )
+        self.reader.read_packet(lap(2, 800, packet_format=2026))
+        self.reader.read_packet(event(b"RDFL", packet_format=2026))
+        # Returning to pits at 120 km/h must NOT clear Red Flag prematurely.
+        self.reader.read_packet(car_telemetry(120, 0.3, 0.0, 0.0, packet_format=2026))
+        self.assertEqual(self.reader.get_state(True).race.safety_car, "red_flag")
+
+        # Car comes to a halt on the grid/pits, then restarts without LGOT -> fallback clears.
+        self.reader.read_packet(car_telemetry(0, 0.0, 0.0, 0.0, packet_format=2026))
+        self.reader.read_packet(lap(3, 120, last_ms=145000, packet_format=2026))
+        self.reader.read_packet(car_telemetry(95, 1.0, 0.0, 0.0, packet_format=2026))
+        self.assertEqual(self.reader.get_state(True).race.safety_car, "none")
+
+    def test_standing_start_negative_distance_and_early_lgot_mark_lap1_dirty(self):
+        self.reader.read_packet(
+            session(
+                packet_format=2026,
+                session_type=15,
+                track=7,
+                length=5891,
+                formula=13,
+                total_laps=20,
+                uid=1,
+            )
+        )
+        # LGOT fires before the first LapData packet, and car starts behind the line (< 0 m).
+        self.reader.read_packet(event(b"LGOT", packet_format=2026))
+        self.reader.read_packet(lap(1, -65, packet_format=2026))
+        self.reader.read_packet(lap(1, 50, packet_format=2026))
+        self.reader.read_packet(car_telemetry(180, 1.0, 0.0, 0.0, packet_format=2026))
+        self.reader.read_packet(lap(2, 20, last_ms=97500, packet_format=2026))
+
+        laps = self.reader.get_state(True).race.lap_history
+        self.assertEqual(len(laps), 1)
+        self.assertFalse(laps[0].is_clean)
+
+    def test_f1_26_clipping_debounce_ignores_two_tick_mguk_lag_and_flashback_clears_ers(
+        self,
+    ):
+        self.reader.read_packet(
+            session(
+                packet_format=2026,
+                session_type=15,
+                track=7,
+                length=5891,
+                formula=13,
+                total_laps=20,
+                uid=1,
+            )
+        )
+        # Establish that MGU-K has delivered power on this lap.
+        self.reader.read_packet(lap(1, 200, packet_format=2026))
+        self.reader.read_packet(
+            car_status(
+                store_j=2_400_000.0,
+                deploy_mode=1,
+                packet_format=2026,
+                mguk_power_w=350_000.0,
+            )
+        )
+        self.reader.read_packet(car_telemetry(210, 1.0, 0.0, 0.0, packet_format=2026))
+
+        # Two ticks of stale 0 W MGU-K on full throttle must NOT trigger false clipping.
+        self.reader.read_packet(
+            car_status(
+                store_j=2_400_000.0,
+                deploy_mode=1,
+                packet_format=2026,
+                mguk_power_w=0.0,
+            )
+        )
+        for dist in (225, 250):
+            self.reader.read_packet(lap(1, dist, packet_format=2026))
+            self.reader.read_packet(
+                car_telemetry(220, 1.0, 0.0, 0.0, packet_format=2026)
+            )
+        self.assertFalse(self.reader.get_state(True).race.ers.clipping_now)
+
+        # Third consecutive tick confirms real clipping and backfills distance.
+        self.reader.read_packet(lap(1, 275, packet_format=2026))
+        self.reader.read_packet(car_telemetry(225, 1.0, 0.0, 0.0, packet_format=2026))
+        self.assertTrue(self.reader.get_state(True).race.ers.clipping_now)
+
+        # Finish Lap 1 -> Lap 2 has recorded clipping, then flashback to Lap 1 clears stale ERS stats.
+        self.reader.read_packet(lap(2, 10, last_ms=91000, packet_format=2026))
+        self.assertGreater(
+            self.reader.get_state(True).race.ers.clipping_distance_last_lap_m, 0
+        )
+        self.reader.read_packet(lap(1, 100, packet_format=2026))
+        after_fb = self.reader.get_state(True).race.ers
+        self.assertEqual(after_fb.clipping_distance_last_lap_m, 0)
+        self.assertIsNone(after_fb.net_last_lap_percent)
+        self.assertEqual(after_fb.last_lap_trace, [])
+
+    def test_monochrome_custom_livery_maps_to_mono_accent(self):
+        self.reader.read_packet(
+            participants(
+                105, colours=[(14, 14, 14), (240, 240, 240)], packet_format=2026
+            )
+        )
+        state = self.reader.get_state(True)
+        self.assertEqual(state.team_key, "mono")
+        self.assertIsNone(state.team_color)
+
+    def test_f1_26_detects_high_speed_super_clipping_with_battery_above_zero(self):
+        # Silverstone F1 26: car at 305 km/h full throttle with 42% battery.
+        self.reader.read_packet(
+            session(
+                packet_format=2026,
+                session_type=15,
+                track=7,
+                length=5891,
+                formula=13,
+                total_laps=20,
+                uid=1,
+            )
+        )
+        # First, normal 290+ km/h regulatory taper (0 W deploy, no harvest) must NOT flag clipping.
+        self.reader.read_packet(
+            car_status(
+                store_j=1_680_000.0,  # 42%
+                deploy_mode=1,
+                harvested_j=4_000_000.0,
+                packet_format=2026,
+                mguk_power_w=350_000.0,
+            )
+        )
+        self.reader.read_packet(lap(1, 3500, packet_format=2026))
+        self.reader.read_packet(car_telemetry(260, 1.0, 0.0, 0.0, packet_format=2026))
+
+        for dist in (3600, 3630, 3660, 3690):
+            self.reader.read_packet(
+                car_status(
+                    store_j=1_680_000.0,
+                    deploy_mode=1,
+                    harvested_j=4_000_000.0,  # constant: not harvesting
+                    packet_format=2026,
+                    mguk_power_w=0.0,
+                )
+            )
+            self.reader.read_packet(lap(1, dist, packet_format=2026))
+            self.reader.read_packet(
+                car_telemetry(305, 1.0, 0.0, 0.0, packet_format=2026)
+            )
+        self.assertFalse(self.reader.get_state(True).race.ers.clipping_now)
+
+        # Now MGU-K switches to harvesting at 305 km/h full throttle (super clipping) with 42% store.
+        harvest = 4_000_000.0
+        for dist in (3720, 3750, 3780, 3810):
+            harvest += 15_000.0  # +15 kJ per tick -> active regeneration
+            self.reader.read_packet(
+                car_status(
+                    store_j=1_720_000.0,  # 43% (rising, far from 0%)
+                    deploy_mode=1,
+                    harvested_j=harvest,
+                    packet_format=2026,
+                    mguk_power_w=-75_000.0,
+                )
+            )
+            self.reader.read_packet(lap(1, dist, packet_format=2026))
+            self.reader.read_packet(
+                car_telemetry(305, 1.0, 0.0, 0.0, packet_format=2026)
+            )
+        live_ers = self.reader.get_state(True).race.ers
+        self.assertTrue(live_ers.clipping_now)
+        self.assertEqual(live_ers.action, "save")
+
+        self.reader.read_packet(lap(2, 10, last_ms=90500, packet_format=2026))
+        after_lap = self.reader.get_state(True).race.ers
+        self.assertGreaterEqual(after_lap.clipping_distance_last_lap_m, 90)
+        self.assertTrue(any(pt.clipping for pt in after_lap.last_lap_trace))
+
+    def test_known_and_learned_mod_track_lengths_identify_automatically(self):
+        # Nurburgring in-game mod length (5074 m) is recognised automatically.
+        self.reader.read_packet(
+            session(packet_format=2026, session_type=15, track=7, length=5074, uid=1)
+        )
+        self.assertEqual(self.reader.get_state(True).track_id, "germany_nurburgring")
+
+        # Any unrecognised mod track length (e.g. 4510 m) returns None until confirmed once,
+        # after which it is remembered automatically across future sessions.
+        self.reader.read_packet(
+            session(packet_format=2026, session_type=15, track=4, length=4510, uid=2)
+        )
+        self.assertIsNone(self.reader.get_state(True).track_id)
+        self.assertTrue(
+            self.reader.remember_mod_track("germany_hockenheim", persist=False)
+        )
+        self.assertEqual(self.reader.get_state(True).track_id, "germany_hockenheim")
+
+        # New session on the same mod length now identifies automatically.
+        self.reader.read_packet(
+            session(packet_format=2026, session_type=15, track=4, length=4510, uid=3)
+        )
+        self.assertEqual(self.reader.get_state(True).track_id, "germany_hockenheim")
+
+    def test_live_mid_lap_updates_turn_metrics_and_live_battery_trace(self):
+        self.reader.read_packet(
+            session(
+                packet_format=2026,
+                session_type=15,
+                track=7,
+                length=5891,
+                formula=13,
+                total_laps=20,
+                uid=1,
+            )
+        )
+        # Complete Lap 1 cleanly.
+        for distance in range(0, 5891, 40):
+            self.reader.read_packet(damage((distance / 5891) * 2.5))
+            self.reader.read_packet(
+                car_status(2_400_000.0, deploy_mode=1, packet_format=2026)
+            )
+            self.reader.read_packet(lap(1, distance, packet_format=2026))
+            self.reader.read_packet(motion(4.0, 3.0))
+            self.reader.read_packet(
+                car_telemetry(180, 0.8, 0.4, 0.0, packet_format=2026)
+            )
+        self.reader.read_packet(lap(2, 10, last_ms=90000, packet_format=2026))
+        after_lap1 = self.reader.get_state(True).race
+        self.assertGreater(len(after_lap1.ers.last_lap_trace), 10)
+        self.assertEqual(after_lap1.ers.live_trace, [])
+        # With only 1 clean lap, pace loss is None for all turns.
+        self.assertTrue(all(m.time_loss_s is None for m in after_lap1.turn_metrics))
+
+        # Drive halfway through Lap 2 slower through early turns -> pace loss & live_trace update live mid-lap!
+        for distance in range(20, 2600, 40):
+            self.reader.read_packet(damage(2.5 + (distance / 5891) * 2.5))
+            self.reader.read_packet(
+                car_status(2_000_000.0, deploy_mode=1, packet_format=2026)
+            )
+            self.reader.read_packet(lap(2, distance, packet_format=2026))
+            self.reader.read_packet(motion(4.0, 3.0))
+            self.reader.read_packet(
+                car_telemetry(140, 0.7, 0.4, 0.0, packet_format=2026)
+            )
+        mid_lap2 = self.reader.get_state(True).race
+        self.assertGreater(len(mid_lap2.ers.live_trace), 5)
+        self.assertGreater(len(mid_lap2.ers.last_lap_trace), 10)
+        self.assertGreater(len(mid_lap2.ers.avg_lap_trace), 10)
+        self.assertTrue(any(m.time_loss_s is not None for m in mid_lap2.turn_metrics))
+
+    def test_avg_lap_trace_averages_clean_laps_and_rolls_back_on_flashback(self):
+        self.reader.read_packet(
+            session(
+                packet_format=2026,
+                session_type=15,
+                track=7,
+                length=5891,
+                formula=13,
+                total_laps=20,
+                uid=1,
+            )
+        )
+        # Lap 1: 80% store across the lap.
+        for distance in range(200, 5800, 200):
+            self.reader.read_packet(
+                car_status(3_200_000.0, deploy_mode=1, packet_format=2026)
+            )
+            self.reader.read_packet(lap(1, distance, packet_format=2026))
+            self.reader.read_packet(
+                car_telemetry(220, 0.8, 0.0, 0.0, packet_format=2026)
+            )
+        self.reader.read_packet(lap(2, 10, last_ms=90000, packet_format=2026))
+        # Lap 2: 40% store across the lap -> average should be 60%.
+        for distance in range(200, 5800, 200):
+            self.reader.read_packet(
+                car_status(1_600_000.0, deploy_mode=1, packet_format=2026)
+            )
+            self.reader.read_packet(lap(2, distance, packet_format=2026))
+            self.reader.read_packet(
+                car_telemetry(220, 0.8, 0.0, 0.0, packet_format=2026)
+            )
+        self.reader.read_packet(lap(3, 10, last_ms=90000, packet_format=2026))
+        after_lap2 = self.reader.get_state(True).race.ers
+        self.assertGreater(len(after_lap2.avg_lap_trace), 10)
+        self.assertAlmostEqual(
+            after_lap2.avg_lap_trace[5].store_percent, 60.0, places=1
+        )
+        self.assertAlmostEqual(
+            after_lap2.last_lap_trace[5].store_percent, 40.0, places=1
+        )
+
+        # Flashback to lap 2 -> drops lap 2 from average, restoring lap 1's 80%.
+        self.reader.read_packet(lap(2, 100, packet_format=2026))
+        after_flashback = self.reader.get_state(True).race.ers
+        self.assertAlmostEqual(
+            after_flashback.avg_lap_trace[5].store_percent, 80.0, places=1
+        )
+
+    def test_setup_change_on_start_straight_keeps_first_tt_lap_usable(self):
+        self.reader.read_packet(
+            session(
+                packet_format=2026,
+                session_type=18,
+                track=7,
+                length=5891,
+                formula=13,
+                uid=1,
+            )
+        )
+        self.reader.read_packet(setup(front_wing=45))
+        self.reader.read_packet(lap(1, 50, packet_format=2026))
+        self.reader.read_packet(motion(4.0, 3.0))
+        self.reader.read_packet(car_telemetry(260, 1.0, 0.0, 0.0, packet_format=2026))
+
+        # Delayed Packet 5 with the new garage setup lands at 120m (<5% of 5891m): lap stays usable!
+        self.reader.read_packet(lap(1, 120, packet_format=2026))
+        self.reader.read_packet(setup(front_wing=43))
+        self.assertTrue(self.reader.lap_is_usable)
+        for distance in range(200, 5850, 200):
+            self.reader.read_packet(lap(1, distance, packet_format=2026))
+            self.reader.read_packet(motion(4.0, 3.0))
+            self.reader.read_packet(
+                car_telemetry(200, 0.8, 0.2, 0.0, packet_format=2026)
+            )
+        self.reader.read_packet(lap(2, 10, last_ms=93200, packet_format=2026))
+        self.assertEqual(len(self.reader.session.laps), 1)
+        self.assertAlmostEqual(self.reader.session.laps[0].time, 93.2, places=2)
+
+        # Changing setup mid-lap (>5% of lap) still discards that mixed lap.
+        self.reader.read_packet(lap(2, 2000, packet_format=2026))
+        self.reader.read_packet(setup(front_wing=41))
+        self.assertFalse(self.reader.lap_is_usable)
 
 
 if __name__ == "__main__":

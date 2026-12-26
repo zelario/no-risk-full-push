@@ -58,7 +58,7 @@ from src.telemetry import TelemetryReader, start_listening
 from src.track_finder import find_track
 
 INTERFACE_FOLDER = BUNDLE_FOLDER / "src" / "frontend" / "dist"
-SECONDS_BETWEEN_UPDATES = 0.1
+SECONDS_BETWEEN_UPDATES = 0.033
 SECONDS_WITHOUT_PACKETS = 2.0
 LOCAL_HOSTS = ["localhost", "127.0.0.1"]
 
@@ -127,6 +127,10 @@ class SaveSetupRequest(BaseModel):
 class OtherTrackReply(BaseModel):
     reply: str
     track_id: str | None  # None when the agent needs to know more
+
+
+class MatchModTrackRequest(BaseModel):
+    track_id: str
 
 
 class RadioConfigResponse(BaseModel):
@@ -253,6 +257,7 @@ def talk_to_engineer(request: EngineerRequest) -> EngineerReply:
     lap_tables = (
         telemetry.measure_laps(request.track_id) if request.use_telemetry else None
     )
+    race_state = telemetry.build_race_state() if request.use_telemetry else None
     try:
         reply = ask_engineer(
             request.messages,
@@ -261,11 +266,17 @@ def talk_to_engineer(request: EngineerRequest) -> EngineerReply:
             request.setup,
             summary,
             lap_tables,
+            race_state=race_state,
         )
     except EngineerError as error:
         raise HTTPException(503, error.code) from error
     radio.record_exchange(
-        request.version, request.track_id, request.mode, request.messages, reply
+        request.version,
+        request.track_id,
+        request.mode,
+        request.messages,
+        reply,
+        is_race=race_state is not None,
     )
     return reply
 
@@ -280,6 +291,14 @@ def add_other_track(request: OtherTrackRequest) -> OtherTrackReply:
         save_my_track(track)
         tracks[track.track_id] = track
     return OtherTrackReply(reply=reply, track_id=track.track_id if track else None)
+
+
+@app.post("/api/tracks/match")
+def match_mod_track(request: MatchModTrackRequest) -> dict[str, bool]:
+    """Bind the current unrecognised mod track length to the chosen track_id."""
+    if request.track_id not in tracks:
+        raise HTTPException(404, "unknown_track")
+    return {"ok": telemetry.remember_mod_track(request.track_id)}
 
 
 @app.get("/api/session")

@@ -36,8 +36,10 @@ RADIO_SETTINGS_FILE = USER_DATA_FOLDER / "radio_settings.json"
 DEFAULT_VOICE = "en-GB-RyanNeural"
 DEFAULT_STT_MODEL = "tiny.en"
 STT_PROMPT = (
-    "Formula 1 setup: understeer, oversteer, turn 1, turn 9, braking, entry, apex, exit, "
-    "straight, top speed, differential, front wing, rear wing, camber, toe, ride height, tyres, wet, rain, race."
+    "Formula 1 engineer radio: understeer, oversteer, turn 1, turn 9, braking, entry, apex, exit, "
+    "straight, top speed, differential, front wing, rear wing, camber, toe, ride height, brake bias, "
+    "tyres, soft, medium, hard, inters, wets, pit, box, stint, cliff, safety car, vsc, red flag, "
+    "battery, ers, boost, overtake, clipping, rain, wet, pace, race."
 )
 SAMPLE_RATE_HZ = 16_000
 MIN_RECORDING_SECONDS = 0.25
@@ -559,7 +561,7 @@ class RadioController:
         self._pending_transcript: str | None = None
         self._exchange_counter = 0
         self._last_exchange: RadioExchange | None = None
-        self._history_key: tuple[str, str, str] | None = None
+        self._history_key: tuple[str, str, str, bool] | None = None
         self._history: list[
             tuple[Literal["driver", "engineer"], str, list[SliderChange]]
         ] = []
@@ -619,9 +621,10 @@ class RadioController:
         mode: Mode,
         messages: list[ChatMessage],
         reply: EngineerReply,
+        is_race: bool = False,
     ) -> None:
         """Keep typed engineer chat synced into radio history for voice follow-ups."""
-        self._history_key = (version, track_id, mode)
+        self._history_key = (version, track_id, mode, is_race)
         self._history = [
             (message.role, message.text, []) for message in messages[-17:]
         ] + [("engineer", reply.reply, reply.changes)]
@@ -692,7 +695,8 @@ class RadioController:
             version, track_id, mode, weather, setup, use_telemetry = (
                 self._resolve_active_context()
             )
-            session_key = (version, track_id, mode)
+            race_state = self.telemetry.build_race_state() if use_telemetry else None
+            session_key = (version, track_id, mode, race_state is not None)
             if self._history_key != session_key:
                 self._history_key = session_key
                 self._history = []
@@ -721,15 +725,27 @@ class RadioController:
                 )
                 for role, text, changes in self._history[-18:]
             ] + [ChatMessage(role="driver", text=transcript)]
-            reply = await asyncio.to_thread(
-                self._engineer_fn,
-                messages,
-                self.tracks[track_id],
-                baseline,
-                setup,
-                summary,
-                lap_tables,
-            )
+            if race_state is not None:
+                reply = await asyncio.to_thread(
+                    self._engineer_fn,
+                    messages,
+                    self.tracks[track_id],
+                    baseline,
+                    setup,
+                    summary,
+                    lap_tables,
+                    race_state=race_state,
+                )
+            else:
+                reply = await asyncio.to_thread(
+                    self._engineer_fn,
+                    messages,
+                    self.tracks[track_id],
+                    baseline,
+                    setup,
+                    summary,
+                    lap_tables,
+                )
         except EngineerError as error:
             self._pending_transcript = None
             self._error = error.code

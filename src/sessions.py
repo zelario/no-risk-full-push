@@ -97,6 +97,11 @@ def make_trace(lap: Lap, length: float) -> LapTrace:
 
 class LapRecord(LapView):
     time: float  # seconds
+    lap_number: int = 0
+    stint: int = 1
+    is_clean: bool = True
+    max_wear_percent: float | None = None
+    compound: str | None = None
     setup: SetupSliders | None = Field(exclude=True)  # None when the game did not send it
     trace: LapTrace = Field(exclude=True)  # big, so the interface asks for it apart
 

@@ -46,6 +46,7 @@ CONTINUOUS_FIELDS = (
     "front_ratio",
     "rear_slip",
     "front_slip",
+    "wear_max",
 )
 
 Lap = list[dict]
@@ -63,7 +64,12 @@ def resample_lap(samples: Lap, length: float) -> Lap:
         share = min(max((target - here["distance"]) / gap, 0), 1) if gap > 0 else 0
         point = dict(here)
         for field in CONTINUOUS_FIELDS:
-            if field in here and field in after:
+            if (
+                field in here
+                and field in after
+                and here[field] is not None
+                and after[field] is not None
+            ):
                 point[field] = here[field] + (after[field] - here[field]) * share
         if "gear" in here and "gear" in after:
             point["gear"] = here["gear"] if share < 0.5 else after["gear"]
@@ -272,11 +278,19 @@ def measure_handling(lap: Lap, turns: list[tuple[str, float]]) -> list[dict]:
             lap[entry : apex + 1],
             lap[apex : max(exit_, apex) + 1],
         )
+        entry_wear = lap[entry].get("wear_max")
+        exit_wear = lap[exit_].get("wear_max")
+        tyre_wear_delta = (
+            round(max(0.0, exit_wear - entry_wear), 3)
+            if entry_wear is not None and exit_wear is not None
+            else None
+        )
         rows.append(
             row
             | {
                 "balance_entry": balance(entry_points),
                 "balance_exit": balance(exit_points),
+                "tyre_wear_delta": tyre_wear_delta,
                 "braking_while_turning_percent": (
                     100
                     * sum(point["brake"] > PEDAL_PRESSED for point in turning_in)
@@ -394,6 +408,7 @@ def average_laps(laps: list[list[dict]]) -> list[dict]:
         "segment_time_s": 3,
         "balance_entry": 1,
         "balance_exit": 1,
+        "tyre_wear_delta": 3,
     }
 
     def join(name: str, values: list):

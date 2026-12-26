@@ -295,6 +295,57 @@ class RadioUnitTest(unittest.TestCase):
             self.assertEqual(beeps, ["start"])
             self.assertEqual(state.status, "recording")
 
+    def test_radio_uses_race_engineer_during_live_race(self):
+        from src.race_analysis import RaceState, TyreSummary
+
+        fake = FakeGemini({"reply": "Box this lap for fresh mediums."})
+        race_state = RaceState(
+            current_lap=12,
+            total_laps=20,
+            safety_car="sc",
+            weather_now="clear",
+            tyres=TyreSummary(
+                compound="soft",
+                age_laps=12,
+                max_wear_percent=66.0,
+                wear_per_wheel=[66.0, 55.0, 48.0, 46.0],
+                wear_per_lap_percent=5.4,
+            ),
+        )
+        self.telemetry.version = "f1_26"
+        self.telemetry.track_id = "silverstone"
+        self.telemetry.is_race_session = True
+
+        with tempfile.TemporaryDirectory() as folder:
+            controller = RadioController(
+                self.tracks,
+                self.telemetry,
+                settings_path=Path(folder) / "radio_settings.json",
+                transcriber=lambda pcm: "Should I pit under safety car?",
+                speaker=lambda text, voice: None,
+                beeper=lambda kind: None,
+                engineer_fn=lambda *args, **kwargs: engineer.ask_engineer(
+                    *args, client=fake, **kwargs
+                ),
+                key_available=lambda: True,
+            )
+            controller.update_context(
+                RadioContext(
+                    version="f1_26", track_id="silverstone", mode="tt", weather="dry"
+                )
+            )
+            with patch.object(
+                self.telemetry, "build_race_state", return_value=race_state
+            ):
+                exchange = asyncio.run(controller.handle_audio_clip(b"\x01\x00" * 160))
+            self.assertIsNotNone(exchange)
+            assert exchange is not None
+            self.assertEqual(exchange.changes, [])
+            self.assertIn("Box this lap", exchange.reply)
+            instructions = fake.request["config"].system_instruction
+            self.assertIn("Parc ferme is active during a race", instructions)
+            self.assertIn('"safety_car": "sc"', instructions)
+
 
 class RadioApiTest(ApiTestCase):
     def test_radio_endpoints_and_bind(self):

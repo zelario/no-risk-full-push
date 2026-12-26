@@ -27,6 +27,7 @@ DATA_FOLDER = BUNDLE_FOLDER / "data"
 USER_DATA_FOLDER = APP_FOLDER / "data"
 MY_TRACKS_FILE = USER_DATA_FOLDER / "my_tracks.json"
 MY_SETUPS_FILE = USER_DATA_FOLDER / "my_setups.json"
+MOD_TRACK_LENGTHS_FILE = USER_DATA_FOLDER / "mod_track_lengths.json"
 
 
 def read_rows(path: Path) -> list[dict]:
@@ -99,6 +100,27 @@ def delete_my_setup(setup_id: str) -> bool:
 
 def load_all_tracks() -> dict[str, TrackProfile]:
     return load_tracks() | load_my_tracks()
+
+
+def load_mod_track_lengths() -> dict[str, str]:
+    """Return learned in-game mod track signatures ('game_id:length' or 'length') -> track_id."""
+    if not MOD_TRACK_LENGTHS_FILE.exists():
+        return {}
+    try:
+        raw = json.loads(MOD_TRACK_LENGTHS_FILE.read_text(encoding="utf-8"))
+        return {str(k): str(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_mod_track_lengths(entries: dict[str, str]) -> dict[str, str]:
+    """Merge and persist learned in-game mod track lengths."""
+    saved = load_mod_track_lengths() | entries
+    MOD_TRACK_LENGTHS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    MOD_TRACK_LENGTHS_FILE.write_text(
+        json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return saved
 
 
 @cache

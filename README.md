@@ -26,12 +26,14 @@
 - **Hands-free voice radio:** Talk to your engineer while driving fullscreen using a keyboard key or controller button, and hear the answer back in your headset.
 - **Mod tracks & setup adaptation:** Builds a starting setup for mod tracks (like Portimão, Sepang, or Mugello) by matching them to official circuits, and adapts any dry Time Trial setup for **Race** or **Wet** conditions on demand.
 - **Live setup sync & presets:** Mirrors your in-game car setup automatically and lets you save and reload your own presets under **My setups**.
+- **Live Race Hub (F1 25 & F1 26):** Switches automatically during Race and Sprint sessions to show live pace-loss and tyre-wear corner maps, F1 26 super-clipping & live-vs-average battery curves, F1 25 multi-lap reserve trends, rain forecast, SC/VSC/Red Flag protection, and a dedicated parc-fermé AI race engineer.
+- **Team-matched accent colours:** Automatically adapts the UI accent colour to your in-game car livery or any team theme in Settings.
 
 ## Quick Start
 
 ### Option 1: Standalone Windows `.exe` (no Python required)
 
-1. Download and extract `NoRiskFullPush-v1.0.0-win64.zip` from [GitHub Releases](https://github.com/zelario/no-risk-full-push/releases/latest).
+1. Download and extract `NoRiskFullPush-v1.1.0-win64.zip` from [GitHub Releases](https://github.com/zelario/no-risk-full-push/releases/latest).
 2. *(Optional)* To use the AI Race Engineer and Voice Radio, get a free [Gemini API key](https://aistudio.google.com/apikey), copy `.env.example` to `.env` next to `NoRiskFullPush.exe`, and add your key:
    ```env
    GEMINI_API_KEY=your_api_key_here
@@ -82,6 +84,17 @@ Each corner is split into entry (before the apex) and exit (after the apex):
 | **Grey** | Balanced |
 
 Session laps stay available while the app is open and clear automatically when you close it.
+
+## Race Hub
+
+During Race and Sprint sessions, the app switches automatically to the **Race Hub** layout:
+
+<img src="docs/preview-race.png" alt="No Risk, Full Push Race Hub at Circuit de Monaco showing pace-loss and tyre-wear map, live vs average battery curve, rain forecast, lap times, and pit-wall AI engineer" width="100%" />
+
+- **Dual-layer corner map:** Red inner road segments show where you are losing pace vs. your best clean pass in the stint, while the outer amber halo highlights corners with the highest tyre wear.
+- **Battery management:** F1 26 shows your live battery curve against your clean-lap average (`Live vs avg`) with real straight-line super-clipping zones; F1 25 tracks your multi-lap reserve trend against a circuit-adapted target.
+- **Rain & neutralizations:** Tracks the in-game weather forecast and automatically freezes clean pace/ERS averages during Safety Car, VSC, Red Flag, and pit laps.
+- **Live Race Engineer:** Switches to parc-fermé mode (strategy, pit timing, battery, and driving adjustments only, with no illegal setup changes).
 
 ## Voice Radio
 

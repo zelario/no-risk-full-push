@@ -5,5 +5,7 @@ node_modules/
 src/frontend/dist/
 data/my_tracks.json
 data/my_setups.json
+data/mod_track_lengths.json
 data/radio_settings.json
+simulators/
 desktop.ini

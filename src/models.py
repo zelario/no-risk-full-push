@@ -9,9 +9,16 @@ Mode = Literal["race", "tt"]
 Weather = Literal["dry", "wet"]
 
 TRACK_ATTRIBUTES = [
-    "straight_ratio", "slow_corners", "medium_corners", "high_speed_corners",
-    "braking_severity", "traction_demand", "kerb_usage", "surface_bumpiness",
-    "tyre_wear_lateral", "elevation_change",
+    "straight_ratio",
+    "slow_corners",
+    "medium_corners",
+    "high_speed_corners",
+    "braking_severity",
+    "traction_demand",
+    "kerb_usage",
+    "surface_bumpiness",
+    "tyre_wear_lateral",
+    "elevation_change",
 ]
 
 # slider -> (minimum, maximum, step).
@@ -165,7 +172,9 @@ class TrackProfile(BaseModel):
     is_mod: bool
     length_km: float
     corners: int
-    reference_tracks: list[str]  # similar official tracks, chosen in advance for mod tracks
+    reference_tracks: list[
+        str
+    ]  # similar official tracks, chosen in advance for mod tracks
     attributes: dict[str, float]
     # Tracks added with "Other" are estimated by the agent and saved in my_tracks.json.
     is_custom: bool = False
@@ -177,6 +186,19 @@ class SimilarTrack(BaseModel):
     name: str
     similarity: float  # 1 = identical, close to 0 = nothing in common
     attribute_differences: dict[str, float]  # donor minus target
+
+
+class ErsTracePoint(BaseModel):
+    progress: float  # 0.0 to 1.0 around the lap
+    store_percent: float  # 0.0 to 100.0
+    clipping: bool = False
+
+
+class ErsLapPoint(BaseModel):
+    lap_number: int
+    store_percent: float  # 0.0 to 100.0 at lap end
+    hit_ceiling: bool = False
+    neutralized: bool = False
 
 
 class InterpolationBaseline(BaseModel):

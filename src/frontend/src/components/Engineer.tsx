@@ -36,6 +36,13 @@ const EXAMPLES = [
   "It is slow on the straights",
 ];
 
+const RACE_EXAMPLES = [
+  "When should I box?",
+  "Where am I losing time or tyres?",
+  "How is my battery looking?",
+  "Is rain coming before my pit window?",
+];
+
 const SIZES = {
   small: "Small step",
   medium: "Medium step",
@@ -63,6 +70,7 @@ export type EngineerHandle = {
 
 type Props = {
   ref: Ref<EngineerHandle>;
+  isRace?: boolean;
   trackNotes: string;
   conditions: Conditions;
   sliders: Sliders;
@@ -76,6 +84,7 @@ type Props = {
 export const Engineer = memo(function Engineer(props: Props) {
   const {
     ref,
+    isRace = false,
     trackNotes,
     conditions,
     sliders,
@@ -228,9 +237,9 @@ export const Engineer = memo(function Engineer(props: Props) {
       <div className="messages" ref={list} aria-live="polite">
         {messages.length === 0 && !waiting && !radio?.pending_transcript && (
           <div className="examples">
-            {trackNotes && <p>{trackNotes}</p>}
-            <p>How does the car feel?</p>
-            {EXAMPLES.map((example) => (
+            {trackNotes && !isRace && <p>{trackNotes}</p>}
+            <p>{isRace ? "Ask pit wall" : "How does the car feel?"}</p>
+            {(isRace ? RACE_EXAMPLES : EXAMPLES).map((example) => (
               <button
                 key={example}
                 onClick={() => {
@@ -306,7 +315,11 @@ export const Engineer = memo(function Engineer(props: Props) {
           value={draft}
           maxLength={1500}
           aria-label="Message to the engineer"
-          placeholder="Describe the issue and turn"
+          placeholder={
+            isRace
+              ? "Ask about tyres, pit window, rain, or battery"
+              : "Describe the issue and turn"
+          }
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={(event) =>
             event.key === "Enter" && !event.shiftKey && send(event)

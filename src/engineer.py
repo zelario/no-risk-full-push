@@ -24,19 +24,21 @@ from src.models import (
     TrackProfile,
     move_slider,
 )
+from src.race_analysis import RaceState
 from src.sessions import TelemetrySummary
 from src.telemetry import LapTables
 
 DEFAULT_MODEL = "gemini-3.8-flash"
+MID_FALLBACK_MODEL = "gemini-3.5-flash"
 FALLBACK_MODEL = "gemini-3.5-flash-lite"
 TIMEOUT_MILLISECONDS = 60_000
 KEY_CHECK_MILLISECONDS = 5_000
 KeyState = Literal["valid", "missing", "invalid", "unverified", "quota_exhausted"]
 MAXIMUM_CHANGES = 4
-MAX_AUTO_TURNS = 5
+MAX_AUTO_TURNS = 8
 FENCE_PATTERN = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 quota_exhausted = False
-primary_rate_limited = False
+rate_limited_models: set[str] = set()
 TURN_MENTION = re.compile(
     r"\b(?:turns?|curvas?)\s*(\d+[a-z]?)|\bt(\d+[a-z]?)\b", re.IGNORECASE
 )
@@ -102,9 +104,21 @@ Rules:
 - The track attributes (0 to 10) only compare the style of this track with the others. Never turn one into a
   slider value: the base setup already comes from real setups of this track or of its reference tracks.
 - Decide first whether the cause is the driving or the setup. A setup change cannot fix braking too late.
-  - Always check `entry_feel`, `exit_feel`, and `telemetry_summary_feel` BEFORE believing the driver. If the
-    telemetry shows understeer while the driver says oversteer (or vice versa), explicitly tell the driver the
-    telemetry shows the opposite and do NOT propose setup changes for what they misdescribed.
+  - Always check `entry_feel`, `exit_feel`, `wheel_spin_percent`, and `telemetry_phase_highlights` BEFORE
+    believing the driver or relying on `telemetry_summary_feel` alone (entry understeer in the combined
+    average can hide exit oversteer or heavy wheel spin). If the telemetry genuinely shows the opposite of
+    what the driver described across BOTH entry and exit, tell them and do NOT propose changes for what they
+    misdescribed.
+  - Remember `braking_point_m` is metres BEFORE the apex: a LARGER number means braking EARLIER, and a
+    SMALLER number means braking LATER. Never invert this.
+  - Physics and proportion checks: lowering Front Anti-Roll Bar softens the front and gives MORE front grip
+    (never say increasing Front ARB gives more front grip); lowering Rear Anti-Roll Bar or Rear Suspension
+    gives MORE rear grip and traction. When exit oversteer or wheel_spin_percent >= 15% shows up on slow
+    corners (or Front ARB is already softer than Rear ARB and the rear feels loose), stabilise the rear FIRST
+    (lower On-Throttle Differential, softer Rear Anti-Roll Bar, or softer Rear Suspension) before sharpening
+    the front further. If Front Wing is already far above Rear Wing (split >= 12) or fast corners show
+    oversteer, prefer Brake Bias rearward (when rear_lock_percent is 0), Front Suspension, or Front Toe
+    instead of stacking even more Front Wing.
   - It points to driving when the understeer is on entry with braking_while_turning_percent high (over about 40),
     when max_steer_percent or mean_steer_percent is very high while losing time (scrubbing the front tyres),
     when the driver brakes later, enters faster, or gets on full throttle earlier (`last_full_throttle_after_m`
@@ -144,6 +158,45 @@ Rules:
 - If the telemetry contradicts the driver, say so. If something is uncertain, say so.
 - If the message is too vague to choose changes, ask one question instead of guessing."""
 
+RACE_ERS_RULES = {
+    "f1_25": (
+        "  - ERS management (F1 25): 4 MJ store, MGU-K plus MGU-H harvest, 4 MJ/lap deploy cap, modes None, "
+        "Medium, Hotlap, Overtake. Protect the reserve target, deploy Overtake when hitting the 100% cap under "
+        "braking or in the <1.0 s attack window, and drain remaining battery in the closing 3 laps."
+    ),
+    "f1_26": (
+        "  - ERS management (F1 26): 350 kW MGU-K, no MGU-H, Medium default with short 1 to 2 second Boost "
+        "bursts on slow exits, and Overtake Mode within 1.0 s of the car ahead. If clipping or super clipping "
+        "is present, name the corners from `clipping_corners` and advise shorter Boost bursts or a brief lift "
+        "before braking."
+    ),
+}
+
+RACE_INSTRUCTIONS_TEMPLATE = """You are the live race engineer on pit wall speaking over team radio to a driver racing in EA Sports F1 on PC.
+Always answer in English, whatever language the driver uses, in at most three short sentences, without em dashes, bullet lists, or markdown.
+Use plain F1 radio language and real numbers from the data, never raw JSON field names.
+
+Rules:
+- Parc ferme is active during a race. NEVER suggest changing garage setup sliders (no suspension, anti-roll bars, camber, toe, ride height, rear wing, brake pressure, or tyre pressures).
+- Only suggest actions the driver can actually take during the race:
+  - Live on the MFD: front brake bias (only for braking-zone corners, never for high-speed flat or lift-only corners: forward for rear locking or entry instability, rearward for front locking or sharper braking turn-in) and on-throttle differential (lower to calm rear wheelspin or exit snaps, higher if traction feels lazy).
+  - At the next pit stop only: front wing adjustment (say clearly "at the next stop").
+  - Driving changes: braking earlier, lifting slightly before turn-in, smoother throttle on exit, or protecting the limiting tyre through the highest-wear corners.
+{ers_rules}
+  - Pit strategy and compounds: base box calls on `laps_remaining`, `max_wear_pct`, `wear_per_lap_pct`, tyre wear per wheel (`FL/FR/RL/RR`), recent lap times, `weather_now`, and `rain_forecast`. Whenever you recommend pitting, ALWAYS name the target compound (Soft, Medium, Hard, Inter, or Wet), and avoid fitting slicks right before imminent rain when extending 1 to 2 laps bridges directly to Intermediates.
+- Neutralizations (`safety_car`):
+  - Under `sc` or `vsc`: never tell the driver to push or attack; remind them to keep battery charged for the restart. Only call a cheap stop if the compound choice makes sense (if rain is 5 minutes away while the track is still dry, weigh staying out 1 to 2 SC laps to box directly for Intermediates instead of fitting slicks).
+  - Under `red_flag`: remind them that tyres can be changed for free on the grid and to be ready for a standing restart.
+- When the driver asks where they are losing time, chewing tyres, or mentions a specific turn (such as "turn 9" or "T9"), use the `Key corners in this race` table to name the worst one to three turns with their actual loss or wear and give a concrete driving or MFD fix.
+- Never invent fuel remaining, gaps to cars behind, rival pit stops, tyre temperatures, or lap times that are not in the data. If the driver asks for something not in telemetry (such as fuel or gap behind), say plainly you do not have that telemetry and answer with what you do have.
+- If the telemetry contradicts the driver (for example which tyre is wearing fastest, whether rain is coming, or understeer vs oversteer), tell them directly with the real numbers."""
+
+
+def build_race_instructions(version: str) -> str:
+    return RACE_INSTRUCTIONS_TEMPLATE.format(
+        ers_rules=RACE_ERS_RULES.get(version, RACE_ERS_RULES["f1_26"])
+    )
+
 
 class EngineerError(Exception):
     """code is one of: missing_key, invalid_key, rate_limited, failed."""
@@ -170,6 +223,10 @@ class ProposedChange(BaseModel):
 class EngineerAnswer(BaseModel):
     reply: str
     changes: list[ProposedChange]
+
+
+class RaceEngineerAnswer(BaseModel):
+    reply: str
 
 
 class SliderChange(BaseModel):
@@ -218,9 +275,9 @@ def is_quota_exhausted() -> bool:
 
 def check_key() -> KeyState:
     """Ask Gemini for the details of the model, which is free. "unverified" means that Gemini did not answer."""
-    global quota_exhausted, primary_rate_limited
+    global quota_exhausted
     quota_exhausted = False
-    primary_rate_limited = False
+    rate_limited_models.clear()
     if not has_api_key():
         return "missing"
     candidates = _model_candidates()
@@ -238,8 +295,8 @@ def check_key() -> KeyState:
                 if is_key_error(error):
                     return "invalid"
                 if is_rate_limit_error(error):
+                    rate_limited_models.add(model)
                     if has_fallback:
-                        primary_rate_limited = True
                         continue
                     quota_exhausted = True
                     return "quota_exhausted"
@@ -334,9 +391,12 @@ def select_turn_names(
                 for field in ("balance_entry", "balance_exit")
                 if row.get(field) is not None
             ]
-            return (max(deviations) if deviations else 0.0) + lost_by_turn.get(
-                row["turn"], 0
-            ) * 5
+            spin_score = (row.get("wheel_spin_percent") or 0) / 15.0
+            return (
+                (max(deviations) if deviations else 0.0)
+                + spin_score
+                + lost_by_turn.get(row["turn"], 0) * 5
+            )
 
         top = sorted(lap_tables.turns, key=priority, reverse=True)[:MAX_AUTO_TURNS]
         return {row["turn"] for row in top}
@@ -366,6 +426,52 @@ def annotate_driver_turns(rows: list[dict], version: str) -> list[dict]:
             }
         )
     return annotated
+
+
+def summarize_phase_highlights(rows: list[dict], version: str) -> dict | None:
+    """Highlight entry balance, exit balance, and wheel spin separately so combined averages never hide exit issues."""
+    if not rows:
+        return None
+    entry_items: list[tuple[float, str]] = []
+    exit_items: list[tuple[float, str]] = []
+    spin_items: list[tuple[float, str]] = []
+    for row in rows:
+        turn = row.get("turn")
+        speed = row.get("apex_speed_kmh") or row.get("entry_speed_kmh") or 0
+        neutral = neutral_offset(speed, version)
+        if row.get("balance_entry") is not None:
+            dev = round(row["balance_entry"] - neutral, 1)
+            if abs(dev) >= 0.8:
+                bwt = row.get("braking_while_turning_percent")
+                bwt_note = f", bwt {bwt}%" if bwt is not None else ""
+                entry_items.append(
+                    (
+                        abs(dev),
+                        f"T{turn}: {describe_balance(row['balance_entry'], neutral)}{bwt_note}",
+                    )
+                )
+        if row.get("balance_exit") is not None:
+            dev = round(row["balance_exit"] - neutral, 1)
+            if abs(dev) >= 0.8:
+                spin = row.get("wheel_spin_percent") or 0
+                spin_note = f", spin {spin}%" if spin >= 10 else ""
+                exit_items.append(
+                    (
+                        abs(dev),
+                        f"T{turn}: {describe_balance(row['balance_exit'], neutral)}{spin_note}",
+                    )
+                )
+        spin = row.get("wheel_spin_percent") or 0
+        if spin >= 15:
+            spin_items.append((spin, f"T{turn}: {spin}%"))
+    entry_items.sort(key=lambda item: item[0], reverse=True)
+    exit_items.sort(key=lambda item: item[0], reverse=True)
+    spin_items.sort(key=lambda item: item[0], reverse=True)
+    return {
+        "worst_entry": [text for _, text in entry_items[:3]],
+        "worst_exit": [text for _, text in exit_items[:3]],
+        "high_wheel_spin": [text for _, text in spin_items[:4]],
+    }
 
 
 def build_context(
@@ -438,6 +544,9 @@ def build_context(
             if telemetry
             else None
         ),
+        "telemetry_phase_highlights": summarize_phase_highlights(
+            lap_tables.turns if lap_tables else [], baseline.version
+        ),
         "telemetry_notes": (
             "balance is raw front minus rear slip angle in degrees. For this game version, a neutral car sits "
             f"around +{NEUTRAL_BALANCE_DEGREES[baseline.version][0]} deg in slow corners, "
@@ -445,6 +554,7 @@ def build_context(
             f"+{NEUTRAL_BALANCE_DEGREES[baseline.version][2]} deg in fast corners; judge understeer (above neutral) "
             "and oversteer (below neutral) relative to those neutral points. "
             "In the turn table, balance_entry is before the apex and balance_exit after it. "
+            "braking_point_m is metres BEFORE the apex (larger = braked earlier, smaller = braked later). "
             "time_through_s covers the same road on every lap. braking_while_turning_percent is the share of "
             "the turn-in with the brakes still on. Wheel lists are FL, FR, RL, RR."
         ),
@@ -496,6 +606,269 @@ def build_context(
     if lap_tables and lap_tables.history:
         parts["Earlier setups tried in this session"] = write_table(lap_tables.history)
     parts["Situation"] = json.dumps(facts, ensure_ascii=False)
+    return "\n\n".join(f"{title}:\n{content}" for title, content in parts.items())
+
+
+def _clipping_corners(track: TrackProfile, trace: list) -> list[str]:
+    """Map clipped ERS trace points (0..1 lap progress) to the nearest track turn labels."""
+    turns = load_turns().get(track.track_id, [])
+    length_m = track.length_km * 1000.0
+    if not turns or length_m <= 0:
+        return []
+    clipped_progress = [point.progress for point in trace if point.clipping]
+    if not clipped_progress:
+        return []
+    found: list[str] = []
+    for prog in clipped_progress:
+        closest = min(
+            turns,
+            key=lambda turn: abs((turn.distance_m / length_m) - prog),
+        )
+        label = f"T{closest.turn}"
+        if label not in found:
+            found.append(label)
+    return found
+
+
+def _build_race_tyres_context(
+    race_state: RaceState, telemetry: TelemetrySummary | None
+) -> dict | None:
+    if race_state.tyres is None:
+        return None
+    wear = race_state.tyres.wear_per_wheel
+    tyres_data: dict = {
+        "compound": race_state.tyres.compound,
+        "age_laps": race_state.tyres.age_laps,
+        "max_wear_pct": race_state.tyres.max_wear_percent,
+        "wear_by_wheel": {
+            "FL": wear[0] if len(wear) > 0 else None,
+            "FR": wear[1] if len(wear) > 1 else None,
+            "RL": wear[2] if len(wear) > 2 else None,
+            "RR": wear[3] if len(wear) > 3 else None,
+        },
+        "wear_per_lap_pct": race_state.tyres.wear_per_lap_percent,
+    }
+    if telemetry and telemetry.tyre_temperatures:
+        temps = telemetry.tyre_temperatures
+        tyres_data["tyre_temps_c"] = {
+            "FL": temps[0],
+            "FR": temps[1],
+            "RL": temps[2],
+            "RR": temps[3],
+        }
+    return tyres_data
+
+
+def _build_race_ers_context(track: TrackProfile, race_state: RaceState) -> dict | None:
+    ers = race_state.ers
+    if ers is None:
+        return None
+    common = {
+        "version": ers.version,
+        "store_pct": ers.store_percent,
+        "deploy_mode": ers.deploy_mode,
+        "recommended_action": ers.action,
+        "net_last_lap_pct": ers.net_last_lap_percent,
+        "hit_ceiling_last_lap": ers.hit_ceiling_last_lap,
+        "delta_to_car_ahead_s": ers.delta_to_car_ahead_s,
+        "in_attack_window": ers.in_attack_window,
+    }
+    if ers.version == "f1_25":
+        return common | {
+            "target_reserve_pct": ers.target_reserve_percent,
+            "deploy_cap_hit_last_lap": ers.deploy_cap_hit_last_lap,
+            "recent_store_trend": [
+                {
+                    "lap": pt.lap_number,
+                    "store_pct": pt.store_percent,
+                    "hit_ceiling": pt.hit_ceiling,
+                    "neutralized": pt.neutralized,
+                }
+                for pt in ers.lap_history[-5:]
+            ],
+        }
+    return common | {
+        "min_store_last_lap_pct": ers.min_store_last_lap_percent,
+        "harvested_last_lap_mj": ers.harvested_last_lap_mj,
+        "deployed_last_lap_mj": ers.deployed_last_lap_mj,
+        "harvest_limit_mj": ers.harvest_limit_mj,
+        "clipping_now": ers.clipping_now,
+        "clipping_distance_last_lap_m": ers.clipping_distance_last_lap_m,
+        "clipping_corners": _clipping_corners(
+            track, [*ers.last_lap_trace, *ers.live_trace]
+        ),
+    }
+
+
+def _build_race_corners_table(
+    track: TrackProfile,
+    version: str,
+    race_state: RaceState,
+    lap_tables: LapTables | None,
+    latest_driver_text: str,
+) -> str:
+    track_turns = load_turns().get(track.track_id, [])
+    turn_info_by_name = {turn.turn: turn for turn in track_turns}
+    metrics_by_name = {metric.turn: metric for metric in race_state.turn_metrics}
+    driver_turns_by_name = {
+        row["turn"]: row
+        for row in annotate_driver_turns(
+            lap_tables.turns if lap_tables else [], version
+        )
+    }
+
+    ordered_names = [turn.turn for turn in track_turns] or list(metrics_by_name)
+    mentioned = {
+        match.group(1) or match.group(2)
+        for match in TURN_MENTION.finditer(latest_driver_text)
+    } & set(ordered_names)
+
+    chosen_names: set[str] = set()
+    if mentioned:
+        for index, name in enumerate(ordered_names):
+            if name in mentioned:
+                chosen_names.update(ordered_names[max(0, index - 1) : index + 2])
+    else:
+        top_pace = sorted(
+            race_state.turn_metrics,
+            key=lambda item: item.time_loss_s or 0.0,
+            reverse=True,
+        )[:4]
+        top_wear = sorted(
+            race_state.turn_metrics,
+            key=lambda item: item.wear_delta_percent or 0.0,
+            reverse=True,
+        )[:4]
+        chosen_names.update(item.turn for item in top_pace + top_wear)
+
+    corner_rows: list[dict] = []
+    for name in ordered_names:
+        if chosen_names and name not in chosen_names:
+            continue
+        metric = metrics_by_name.get(name)
+        info = turn_info_by_name.get(name)
+        driver_row = driver_turns_by_name.get(name)
+        if not metric and not driver_row:
+            continue
+        corner_rows.append(
+            {
+                "turn": name,
+                "type": info.type if info else "",
+                "time_loss_s": metric.time_loss_s if metric else None,
+                "wear_delta_pct": metric.wear_delta_percent if metric else None,
+                "apex_kmh": (
+                    metric.apex_speed_kmh
+                    if metric and metric.apex_speed_kmh is not None
+                    else (driver_row.get("apex_speed_kmh") if driver_row else None)
+                ),
+                "entry_feel": driver_row.get("entry_feel", "") if driver_row else "",
+                "exit_feel": driver_row.get("exit_feel", "") if driver_row else "",
+                "front_lock_pct": (
+                    driver_row.get("front_lock_percent") if driver_row else None
+                ),
+                "wheel_spin_pct": (
+                    driver_row.get("wheel_spin_percent") if driver_row else None
+                ),
+                "brake_turn_pct": (
+                    driver_row.get("braking_while_turning_percent")
+                    if driver_row
+                    else None
+                ),
+            }
+        )
+    return write_table(corner_rows)
+
+
+def build_race_context(
+    track: TrackProfile,
+    baseline: InterpolationBaseline,
+    setup: SetupSliders,
+    telemetry: TelemetrySummary | None,
+    lap_tables: LapTables | None,
+    race_state: RaceState,
+    messages: list[ChatMessage] = (),
+) -> str:
+    """Build a compact, parc-ferme-safe race wall context from live RaceState and telemetry."""
+    latest_driver_text = next(
+        (
+            message.text.lower()
+            for message in reversed(messages)
+            if message.role == "driver"
+        ),
+        "",
+    )
+    laps_remaining = (
+        max(race_state.total_laps - race_state.current_lap, 0)
+        if race_state.total_laps > 0
+        else None
+    )
+    handling_summary = (
+        {
+            "slow": describe_balance(
+                telemetry.balance_slow, NEUTRAL_BALANCE_DEGREES[baseline.version][0]
+            ),
+            "medium": describe_balance(
+                telemetry.balance_medium,
+                NEUTRAL_BALANCE_DEGREES[baseline.version][1],
+            ),
+            "fast": describe_balance(
+                telemetry.balance_fast, NEUTRAL_BALANCE_DEGREES[baseline.version][2]
+            ),
+            "wheel_spin_pct": telemetry.wheel_spin_percent,
+            "front_lock_pct": telemetry.front_lock_percent,
+            "rear_lock_pct": telemetry.rear_lock_percent,
+            "top_speed_kmh": telemetry.top_speed,
+        }
+        if telemetry
+        else None
+    )
+
+    facts = {
+        "game": "F1 26" if baseline.version == "f1_26" else "F1 25",
+        "track": track.model_dump(include={"name", "country", "length_km"}),
+        "lap": {
+            "current": race_state.current_lap,
+            "total": race_state.total_laps,
+            "remaining": laps_remaining,
+        },
+        "safety_car": race_state.safety_car,
+        "weather_now": race_state.weather_now,
+        "rain_forecast": [
+            {
+                "in_min": step.time_offset_min,
+                "weather": step.weather,
+                "rain_pct": step.rain_percent,
+                "track_temp_c": step.track_temp_c,
+            }
+            for step in race_state.rain_forecast
+        ],
+        "tyres": _build_race_tyres_context(race_state, telemetry),
+        "recent_laps": [
+            {
+                "lap": lap.lap_number,
+                "time_s": lap.time_s,
+                "clean": lap.is_clean,
+                "stint": lap.stint,
+                "max_wear_pct": lap.max_wear_percent,
+                "compound": lap.compound,
+            }
+            for lap in race_state.lap_history[-6:]
+        ],
+        "ers": _build_race_ers_context(track, race_state),
+        "handling_summary": handling_summary,
+        "current_mfd_and_front_wing": {
+            "brake_bias": setup.brake_bias,
+            "diff_on_throttle": setup.diff_on_throttle,
+            "front_wing": setup.front_wing,
+        },
+    }
+    corners_table = _build_race_corners_table(
+        track, baseline.version, race_state, lap_tables, latest_driver_text
+    )
+    parts = {
+        "Race state": json.dumps(facts, ensure_ascii=False),
+        "Key corners in this race": corners_table,
+    }
     return "\n\n".join(f"{title}:\n{content}" for title, content in parts.items())
 
 
@@ -552,24 +925,30 @@ def parse_answer(raw_text: str | None, answer_type: type[Answer]) -> Answer:
                 ):
                     valid_changes.append(item)
         payload = {"reply": reply_text, "changes": valid_changes}
+    elif answer_type is RaceEngineerAnswer and isinstance(payload, dict):
+        reply_text = str(payload.get("reply") or "").strip()
+        if not reply_text:
+            raise ValueError("empty_reply")
+        payload = {"reply": reply_text}
     return answer_type.model_validate(payload)
 
 
 def _model_candidates() -> list[str]:
     primary = get_model()
-    if primary == FALLBACK_MODEL:
-        return [primary]
-    if primary_rate_limited:
-        return [FALLBACK_MODEL]
-    return [primary, FALLBACK_MODEL]
+    chain: list[str] = []
+    for model in (primary, MID_FALLBACK_MODEL, FALLBACK_MODEL):
+        if model not in chain:
+            chain.append(model)
+    available = [model for model in chain if model not in rate_limited_models]
+    return available or [chain[-1]]
 
 
 def _build_config(
     instructions: str, answer_type: type[Answer], model: str
 ) -> types.GenerateContentConfig:
     thinking = (
-        types.ThinkingConfig(thinking_level="LOW")
-        if model == "gemini-3.8-flash"
+        types.ThinkingConfig(thinking_level="MINIMAL")
+        if model in (DEFAULT_MODEL, MID_FALLBACK_MODEL)
         else None
     )
     return types.GenerateContentConfig(
@@ -586,8 +965,8 @@ def ask_gemini(
     answer_type: type[Answer],
     client: genai.Client | None = None,
 ) -> Answer:
-    """Send a conversation to Gemini with automatic fallback from primary to flash-lite."""
-    global quota_exhausted, primary_rate_limited
+    """Send a conversation to Gemini with automatic fallback across the model chain."""
+    global quota_exhausted
     client = client or create_client()
     contents = [
         types.Content(
@@ -611,8 +990,8 @@ def ask_gemini(
                 if is_key_error(error):
                     raise EngineerError("invalid_key") from error
                 if is_rate_limit_error(error):
+                    rate_limited_models.add(model)
                     if has_fallback:
-                        primary_rate_limited = True
                         break
                     quota_exhausted = True
                     raise EngineerError("rate_limited") from error
@@ -643,7 +1022,16 @@ def ask_engineer(
     telemetry: TelemetrySummary | None,
     lap_tables: LapTables | None = None,
     client: genai.Client | None = None,
+    race_state: RaceState | None = None,
 ) -> EngineerReply:
+    if race_state is not None:
+        instructions = (
+            f"{build_race_instructions(baseline.version)}\n\n"
+            f"{build_race_context(track, baseline, setup, telemetry, lap_tables, race_state, messages)}"
+        )
+        race_reply = ask_gemini(instructions, messages, RaceEngineerAnswer, client)
+        return EngineerReply(reply=race_reply.reply, changes=[])
+
     instructions = f"{INSTRUCTIONS}\n\n{build_context(track, baseline, setup, telemetry, lap_tables, messages)}"
     reply = ask_gemini(instructions, messages, EngineerAnswer, client)
     changes = calculate_changes(reply.changes, setup)

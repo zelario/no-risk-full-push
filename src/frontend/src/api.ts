@@ -128,11 +128,109 @@ export type RadioConfig = {
   state: RadioState;
   devices: AudioDevice[];
 };
+export type WeatherStep = {
+  time_offset_min: number;
+  weather: string;
+  rain_percent: number;
+  track_temp_c: number | null;
+};
+export type TrackEnergyProfile = "energy_rich" | "balanced" | "energy_starved";
+
+export type ErsTracePoint = {
+  progress: number;
+  store_percent: number;
+  clipping: boolean;
+};
+
+export type ErsLapPoint = {
+  lap_number: number;
+  store_percent: number;
+  hit_ceiling: boolean;
+  neutralized?: boolean;
+};
+
+export type ErsAdviceF125 = {
+  version: "f1_25";
+  track_profile: TrackEnergyProfile;
+  store_percent: number;
+  deploy_mode: string;
+  harvested_mguk_mj: number;
+  harvested_mguh_mj: number;
+  harvested_mj: number;
+  deployed_mj: number;
+  net_last_lap_percent: number | null;
+  target_reserve_percent: number;
+  hit_ceiling_last_lap: boolean;
+  deploy_cap_hit_last_lap: boolean;
+  delta_to_car_ahead_s: number | null;
+  in_attack_window: boolean;
+  lap_history: ErsLapPoint[];
+  action: "save" | "balanced" | "push";
+};
+
+export type ErsAdviceF126 = {
+  version: "f1_26";
+  track_profile: TrackEnergyProfile;
+  store_percent: number;
+  deploy_mode: string;
+  harvested_mj: number;
+  deployed_mj: number;
+  harvested_last_lap_mj: number | null;
+  deployed_last_lap_mj: number | null;
+  harvest_limit_mj: number | null;
+  min_store_last_lap_percent: number | null;
+  net_last_lap_percent: number | null;
+  clipping_distance_last_lap_m: number;
+  clipping_now: boolean;
+  clipping_risk: boolean;
+  hit_ceiling_last_lap: boolean;
+  delta_to_car_ahead_s: number | null;
+  in_attack_window: boolean;
+  last_lap_trace: ErsTracePoint[];
+  avg_lap_trace?: ErsTracePoint[];
+  live_trace?: ErsTracePoint[];
+  action: "save" | "balanced" | "push";
+};
+
+export type ErsAdvice = ErsAdviceF125 | ErsAdviceF126;
+export type TyreSummary = {
+  compound: string;
+  age_laps: number;
+  max_wear_percent: number;
+  wear_per_wheel: number[];
+  wear_per_lap_percent: number | null;
+};
+export type RaceLapPoint = {
+  lap_number: number;
+  time_s: number;
+  max_wear_percent: number | null;
+  compound: string | null;
+  is_clean: boolean;
+  stint: number;
+};
+export type RaceTurnMetric = {
+  turn: string;
+  time_loss_s: number | null;
+  wear_delta_percent: number | null;
+  apex_speed_kmh: number | null;
+};
+export type RaceState = {
+  current_lap: number;
+  total_laps: number;
+  safety_car: "none" | "sc" | "vsc" | "formation" | "red_flag";
+  weather_now: string;
+  rain_forecast: WeatherStep[];
+  ers: ErsAdvice | null;
+  tyres: TyreSummary | null;
+  lap_history: RaceLapPoint[];
+  turn_metrics: RaceTurnMetric[];
+};
 export type Telemetry = {
   listening: boolean;
   receiving: boolean;
   version: Version | null;
   track_id: string | null;
+  track_length?: number;
   mode: Mode | null;
   weather: Weather | null;
   lap_progress: number | null;
@@ -142,6 +240,9 @@ export type Telemetry = {
   live: LapView;
   latest_turn: string | null;
   session_laps: number;
+  team_key?: string | null;
+  team_color?: string | null;
+  race?: RaceState | null;
   radio?: RadioState;
 };
 
@@ -226,6 +327,8 @@ export const addOtherTrack = (messages: ChatMessage[]) =>
   request<{ reply: string; track_id: string | null }>("/api/tracks/other", {
     messages,
   });
+export const matchModTrack = (track_id: string) =>
+  request<{ ok: boolean }>("/api/tracks/match", { track_id });
 export const askEngineer = (
   conditions: Conditions,
   setup: Sliders,

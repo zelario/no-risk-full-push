@@ -9,6 +9,7 @@ import {
   getEngineerKey,
   getSetups,
   getTracks,
+  matchModTrack,
   saveMySetup,
   syncRadioContext,
   type Baseline,
@@ -22,6 +23,7 @@ import {
 } from "./api";
 import { Engineer, type EngineerHandle } from "./components/Engineer";
 import { Flag } from "./components/Flag";
+import { RacePanel } from "./components/RacePanel";
 import { Replay, type ReplayLap } from "./components/Replay";
 import { Settings } from "./components/Settings";
 import { SetupSheet } from "./components/SetupSheet";
@@ -54,12 +56,12 @@ type Loaded = {
 };
 
 export function App() {
-  const [conditions, setConditions] = useState<Conditions>({
+  const [conditions, setConditions] = useState<Conditions>(() => ({
     version: "f1_26",
-    track_id: "malaysia_sepang",
+    track_id: localStorage.getItem("track_id") || "spa",
     mode: "tt",
     weather: "dry",
-  });
+  }));
   const [tracks, setTracks] = useState<Track[]>([]);
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [sliders, setSliders] = useState<Sliders | null>(null);
@@ -93,12 +95,23 @@ export function App() {
     keepsSetup.current = false;
     lastGameSetup.current = null;
     setSaving(false);
+    if (part.track_id) localStorage.setItem("track_id", part.track_id);
     setConditions((current) => ({ ...current, ...part }));
   }
 
   useEffect(() => {
     getEngineerKey().then(setEngineerKey, () => setOffline(true));
-    getTracks().then(setTracks, () => setOffline(true));
+    getTracks().then(
+      (list) => {
+        setTracks(list);
+        setConditions((current) =>
+          list.some((item) => item.track_id === current.track_id)
+            ? current
+            : { ...current, track_id: "spa" },
+        );
+      },
+      () => setOffline(true),
+    );
   }, [attempt]);
 
   useEffect(() => {
@@ -127,7 +140,7 @@ export function App() {
     };
   }, [conditions, attempt]);
 
-  // Follow the game when its track or version changes. The UI always starts from dry TT base.
+  // Follow the game when its track or version changes.
   const { version, track_id } = telemetry ?? {};
   useEffect(() => {
     if (version) {
@@ -150,14 +163,10 @@ export function App() {
 
   // Automatically sync sliders from the car's live UDP setup whenever the game sends a new one.
   const liveGameSetup = telemetry?.receiving ? telemetry.setup : null;
-  const shownTrack = tracks.find(
-    (candidate) => candidate.track_id === loaded?.conditions.track_id,
-  );
   const liveMatchesShown =
     !!loaded &&
     telemetry?.version === loaded.conditions.version &&
-    (telemetry?.track_id === loaded.conditions.track_id ||
-      (telemetry?.track_id === null && !!shownTrack?.is_mod));
+    telemetry?.track_id === loaded.conditions.track_id;
   useEffect(() => {
     if (!liveGameSetup || !liveMatchesShown) return;
     if (
@@ -166,7 +175,14 @@ export function App() {
     ) {
       lastGameSetup.current = liveGameSetup;
       setSliders(liveGameSetup);
-      setSuggestions({});
+      setSuggestions((current) => {
+        const remaining = Object.entries(current).filter(
+          ([key, target]) => liveGameSetup[key as SliderName] !== target,
+        );
+        return remaining.length === Object.keys(current).length
+          ? current
+          : Object.fromEntries(remaining);
+      });
     }
   }, [liveGameSetup, liveMatchesShown]);
 
@@ -346,10 +362,15 @@ export function App() {
   const isCustom = track.is_custom;
   const setupOpen = adjusting || isCustom;
   const gameTrack = isCustom ? null : (telemetry?.track_id ?? null);
+  const unrecognisedMod = Boolean(
+    telemetry?.receiving &&
+    telemetry.track_id === null &&
+    (telemetry.track_length ?? 0) > 0,
+  );
   const sameTrackAsGame =
     !isCustom &&
     telemetry?.version === conditions.version &&
-    (gameTrack === conditions.track_id || (gameTrack === null && track.is_mod));
+    gameTrack === conditions.track_id;
   const gameSetup = telemetry?.receiving ? telemetry.setup : null;
   const canUseGameSetup = !!gameSetup && !sameSetup(gameSetup, sliders);
   const hasTelemetry =
@@ -391,6 +412,8 @@ export function App() {
     ? (number: string) => engineer.current?.mentionCorner(number)
     : undefined;
 
+  const isRaceView = Boolean(telemetry?.race) && sameTrackAsGame && !isCustom;
+
   return (
     <main className="page">
       <header>
@@ -409,12 +432,27 @@ export function App() {
           engineerKey={engineerKey}
           engineerOn={engineerOn}
           onEngineer={switchEngineer}
+          teamKey={telemetry?.team_key ?? null}
+          teamColor={telemetry?.team_color ?? null}
         />
       </header>
 
       {offline && (
         <p className="error" role="alert">
           The app stopped responding. Reopen the app.
+        </p>
+      )}
+      {unrecognisedMod && (
+        <p className="error" role="status">
+          Unrecognised mod track ({telemetry?.track_length?.toLocaleString()}{" "}
+          m). Pick the track you are driving so the app remembers it.{" "}
+          <button
+            type="button"
+            className="text-button"
+            onClick={() => picker.current?.showModal()}
+          >
+            Choose track
+          </button>
         </p>
       )}
       {engineerKey === "quota_exhausted" && (
@@ -438,273 +476,292 @@ export function App() {
         data-adjusting={setupOpen}
         data-engineer={engineerOn}
         data-custom={isCustom}
+        data-view={isRaceView ? "race" : "tt"}
       >
-        {!isCustom && (
-          <div className="lap">
-            {hasTelemetry && replay && (
-              <Replay
-                key={replay.number}
-                lap={replay}
-                point={replayPoint}
-                onPoint={setReplayPoint}
-                onClose={() => setReplay(null)}
-              />
+        {isRaceView ? (
+          <RacePanel
+            version={loaded.conditions.version}
+            track={track}
+            telemetry={telemetry}
+            sameTrack={sameTrackAsGame}
+            onAskTurn={askAboutTurn}
+          />
+        ) : (
+          <>
+            {!isCustom && (
+              <div className="lap">
+                {hasTelemetry && replay && (
+                  <Replay
+                    key={replay.number}
+                    lap={replay}
+                    point={replayPoint}
+                    onPoint={setReplayPoint}
+                    onClose={() => setReplay(null)}
+                  />
+                )}
+                {hasTelemetry && !replay && (
+                  <LapStats
+                    shown={shown}
+                    onShow={setShown}
+                    telemetry={telemetry}
+                    laps={laps}
+                    lapNumber={lapNumber}
+                    onLap={(number) =>
+                      setChosenLap(number > laps.length ? null : number)
+                    }
+                    summary={view.summary}
+                  />
+                )}
+                <div className="track-area">
+                  <TrackOutline
+                    version={loaded.conditions.version}
+                    outline={track.outline}
+                    corners={track.corners}
+                    name={track.name}
+                    lengthKm={track.length_km}
+                    turns={turns}
+                    selected={selectedTurn?.turn}
+                    onCornerClick={hasTelemetry ? setChosenTurn : askAboutTurn}
+                    carProgress={
+                      replay
+                        ? replayProgress
+                        : telemetry?.receiving && sameTrackAsGame
+                          ? telemetry.lap_progress
+                          : null
+                    }
+                  />
+                  {hasTelemetry && !replay && laps.length > 0 && (
+                    <button className="replay-open" onClick={openReplay}>
+                      <svg viewBox="0 0 24 24" aria-hidden>
+                        <path d="M8 5.5v13l10.5-6.5z" />
+                      </svg>
+                      <span>
+                        Replay{" "}
+                        {shown === "lap" && lapNumber < laps.length
+                          ? `lap ${lapNumber}`
+                          : "last lap"}
+                      </span>
+                    </button>
+                  )}
+                </div>
+                {hasTelemetry ? (
+                  <LapDetails
+                    version={loaded.conditions.version}
+                    view={view}
+                    selected={selectedTurn}
+                    onSelect={setChosenTurn}
+                    onAsk={askAboutTurn}
+                  />
+                ) : (
+                  <TelemetryHint
+                    telemetry={telemetry}
+                    sameTrack={sameTrackAsGame}
+                  />
+                )}
+              </div>
             )}
-            {hasTelemetry && !replay && (
-              <LapStats
-                shown={shown}
-                onShow={setShown}
-                telemetry={telemetry}
-                laps={laps}
-                lapNumber={lapNumber}
-                onLap={(number) =>
-                  setChosenLap(number > laps.length ? null : number)
-                }
-                summary={view.summary}
-              />
-            )}
-            <div className="track-area">
-              <TrackOutline
-                version={loaded.conditions.version}
-                outline={track.outline}
-                corners={track.corners}
-                name={track.name}
-                lengthKm={track.length_km}
-                turns={turns}
-                selected={selectedTurn?.turn}
-                onCornerClick={hasTelemetry ? setChosenTurn : askAboutTurn}
-                carProgress={
-                  replay
-                    ? replayProgress
-                    : telemetry?.receiving && sameTrackAsGame
-                      ? telemetry.lap_progress
-                      : null
-                }
-              />
-              {hasTelemetry && !replay && laps.length > 0 && (
-                <button className="replay-open" onClick={openReplay}>
-                  <svg viewBox="0 0 24 24" aria-hidden>
-                    <path d="M8 5.5v13l10.5-6.5z" />
-                  </svg>
-                  <span>
-                    Replay{" "}
-                    {shown === "lap" && lapNumber < laps.length
-                      ? `lap ${lapNumber}`
-                      : "last lap"}
-                  </span>
-                </button>
-              )}
-            </div>
-            {hasTelemetry ? (
-              <LapDetails
-                version={loaded.conditions.version}
-                view={view}
-                selected={selectedTurn}
-                onSelect={setChosenTurn}
-                onAsk={askAboutTurn}
-              />
-            ) : (
-              <TelemetryHint
-                telemetry={telemetry}
-                sameTrack={sameTrackAsGame}
-              />
-            )}
-          </div>
-        )}
 
-        <section className="panel setup" aria-labelledby="setup-title">
-          <div className="panel-top">
-            <h2 id="setup-title">Setup</h2>
-            <div className="panel-actions">
-              <button
-                data-visible={canUseGameSetup}
-                title="Copy the setup of the car in the game"
-                onClick={() => gameSetup && setSliders(gameSetup)}
-              >
-                Use in-game
-              </button>
-              {setupOpen && (
-                <>
+            <section className="panel setup" aria-labelledby="setup-title">
+              <div className="panel-top">
+                <h2 id="setup-title">Setup</h2>
+                <div className="panel-actions">
                   <button
-                    data-visible={!sameSetup(baseline.sliders, sliders)}
-                    onClick={() => setSliders(baseline.sliders)}
+                    data-visible={canUseGameSetup}
+                    title="Copy the setup of the car in the game"
+                    onClick={() => gameSetup && setSliders(gameSetup)}
                   >
-                    Reset to base
+                    Use in-game
                   </button>
+                  {setupOpen && (
+                    <>
+                      <button
+                        data-visible={!sameSetup(baseline.sliders, sliders)}
+                        onClick={() => setSliders(baseline.sliders)}
+                      >
+                        Reset to base
+                      </button>
+                      <button
+                        aria-expanded={saving}
+                        onClick={() => setSaving((open) => !open)}
+                      >
+                        Save
+                      </button>
+                      <button onClick={() => filePicker.current?.click()}>
+                        Import
+                      </button>
+                      <button
+                        onClick={() =>
+                          downloadSetup(loaded.conditions, sliders)
+                        }
+                      >
+                        Export
+                      </button>
+                    </>
+                  )}
+                  {!isCustom && (
+                    <button
+                      aria-expanded={adjusting}
+                      onClick={() =>
+                        changeLayout(() => setAdjusting(!adjusting))
+                      }
+                    >
+                      {adjusting ? "Done" : "Adjust"}
+                    </button>
+                  )}
+                  <input
+                    ref={filePicker}
+                    type="file"
+                    accept=".json"
+                    hidden
+                    onChange={(event) => {
+                      const file = event.target.files?.[0];
+                      if (file) importSetup(file);
+                      event.target.value = ""; // lets the same file be chosen again
+                    }}
+                  />
+                </div>
+              </div>
+              {importError && (
+                <p className="error" role="alert">
+                  {importError}
+                </p>
+              )}
+              {saving && (
+                <form
+                  className="save-form"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    handleSaveSetup();
+                  }}
+                >
+                  <input
+                    type="text"
+                    value={saveName}
+                    maxLength={80}
+                    autoFocus
+                    placeholder="Name this setup (e.g. Race high downforce)"
+                    onChange={(event) => setSaveName(event.target.value)}
+                  />
                   <button
-                    aria-expanded={saving}
-                    onClick={() => setSaving((open) => !open)}
+                    className="main"
+                    type="submit"
+                    disabled={!saveName.trim()}
                   >
                     Save
                   </button>
-                  <button onClick={() => filePicker.current?.click()}>
-                    Import
-                  </button>
                   <button
-                    onClick={() => downloadSetup(loaded.conditions, sliders)}
+                    className="text-button"
+                    type="button"
+                    onClick={() => setSaving(false)}
                   >
-                    Export
+                    Cancel
                   </button>
-                </>
+                </form>
               )}
-              {!isCustom && (
-                <button
-                  aria-expanded={adjusting}
-                  onClick={() => changeLayout(() => setAdjusting(!adjusting))}
-                >
-                  {adjusting ? "Done" : "Adjust"}
-                </button>
-              )}
-              <input
-                ref={filePicker}
-                type="file"
-                accept=".json"
-                hidden
-                onChange={(event) => {
-                  const file = event.target.files?.[0];
-                  if (file) importSetup(file);
-                  event.target.value = ""; // lets the same file be chosen again
-                }}
+              <SetupSheet
+                sliders={sliders}
+                suggestions={engineerOn ? suggestions : {}}
+                onChange={changeSlider}
+                onAdapt={
+                  setupOpen && engineerOn
+                    ? (target) =>
+                        engineer.current?.ask(`Adapt this setup for ${target}`)
+                    : undefined
+                }
               />
-            </div>
-          </div>
-          {importError && (
-            <p className="error" role="alert">
-              {importError}
-            </p>
-          )}
-          {saving && (
-            <form
-              className="save-form"
-              onSubmit={(event) => {
-                event.preventDefault();
-                handleSaveSetup();
-              }}
-            >
-              <input
-                type="text"
-                value={saveName}
-                maxLength={80}
-                autoFocus
-                placeholder="Name this setup (e.g. Race high downforce)"
-                onChange={(event) => setSaveName(event.target.value)}
-              />
-              <button
-                className="main"
-                type="submit"
-                disabled={!saveName.trim()}
-              >
-                Save
-              </button>
-              <button
-                className="text-button"
-                type="button"
-                onClick={() => setSaving(false)}
-              >
-                Cancel
-              </button>
-            </form>
-          )}
-          <SetupSheet
-            sliders={sliders}
-            suggestions={engineerOn ? suggestions : {}}
-            onChange={changeSlider}
-            onAdapt={
-              setupOpen && engineerOn
-                ? (target) =>
-                    engineer.current?.ask(`Adapt this setup for ${target}`)
-                : undefined
-            }
-          />
-          {setupOpen && mySetups.length > 0 && (
-            <div className="origin">
-              <h3>My setups</h3>
-              {mySetups.map((saved) => {
-                const active = sameSetup(saved.sliders, sliders);
-                return (
-                  <div key={saved.setup_id} className="origin-setup">
-                    <button
-                      aria-pressed={active}
-                      title="Load this saved setup"
-                      onClick={() => {
-                        setSliders(saved.sliders);
-                        setSuggestions({});
-                      }}
-                    >
-                      <span>{saved.name}</span>
-                    </button>
-                    <button
-                      className="delete-saved"
-                      title="Delete saved setup"
-                      aria-label={`Delete ${saved.name}`}
-                      onClick={() => handleDeleteSetup(saved.setup_id)}
-                    >
-                      ×
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-          {setupOpen && (
-            <div className="origin" data-references={usesReferences}>
-              <h3>{usesReferences ? "Reference tracks" : "Setups used"}</h3>
-              {usesReferences
-                ? baseline.donor_tracks.map((donor) => (
-                    <button
-                      key={donor.track_id}
-                      onClick={() => change({ track_id: donor.track_id })}
-                    >
-                      <MiniOutline
-                        outline={
-                          tracks.find(
-                            (candidate) =>
-                              candidate.track_id === donor.track_id,
-                          )?.outline ?? []
-                        }
-                      />
-                      <span>{donor.name}</span>
-                      <b title="Weight in the setup">
-                        {Math.round((100 * donor.similarity) / totalSimilarity)}
-                        %
-                      </b>
-                    </button>
-                  ))
-                : sources.map((source, index) => {
-                    const sourceSliders = extractSliders(source);
-                    const active = sameSetup(sourceSliders, sliders);
+              {setupOpen && mySetups.length > 0 && (
+                <div className="origin">
+                  <h3>My setups</h3>
+                  {mySetups.map((saved) => {
+                    const active = sameSetup(saved.sliders, sliders);
                     return (
-                      <div key={source.setup_id} className="origin-setup">
+                      <div key={saved.setup_id} className="origin-setup">
                         <button
                           aria-pressed={active}
-                          title="Start from this real setup"
+                          title="Load this saved setup"
                           onClick={() => {
-                            setSliders(sourceSliders);
+                            setSliders(saved.sliders);
                             setSuggestions({});
                           }}
                         >
-                          <span>
-                            {source.source_name === "F1Laps"
-                              ? `${source.source_name} #${index + 1}`
-                              : source.source_name}
-                          </span>
-                          <b>{source.lap_time_display}</b>
+                          <span>{saved.name}</span>
                         </button>
-                        <a
-                          href={source.source_url}
-                          target="_blank"
-                          rel="noreferrer"
-                          title="Open on F1Laps"
-                          aria-label={`Open ${source.source_name} on F1Laps`}
+                        <button
+                          className="delete-saved"
+                          title="Delete saved setup"
+                          aria-label={`Delete ${saved.name}`}
+                          onClick={() => handleDeleteSetup(saved.setup_id)}
                         >
-                          ↗
-                        </a>
+                          ×
+                        </button>
                       </div>
                     );
                   })}
-            </div>
-          )}
-        </section>
+                </div>
+              )}
+              {setupOpen && (
+                <div className="origin" data-references={usesReferences}>
+                  <h3>{usesReferences ? "Reference tracks" : "Setups used"}</h3>
+                  {usesReferences
+                    ? baseline.donor_tracks.map((donor) => (
+                        <button
+                          key={donor.track_id}
+                          onClick={() => change({ track_id: donor.track_id })}
+                        >
+                          <MiniOutline
+                            outline={
+                              tracks.find(
+                                (candidate) =>
+                                  candidate.track_id === donor.track_id,
+                              )?.outline ?? []
+                            }
+                          />
+                          <span>{donor.name}</span>
+                          <b title="Weight in the setup">
+                            {Math.round(
+                              (100 * donor.similarity) / totalSimilarity,
+                            )}
+                            %
+                          </b>
+                        </button>
+                      ))
+                    : sources.map((source, index) => {
+                        const sourceSliders = extractSliders(source);
+                        const active = sameSetup(sourceSliders, sliders);
+                        return (
+                          <div key={source.setup_id} className="origin-setup">
+                            <button
+                              aria-pressed={active}
+                              title="Start from this real setup"
+                              onClick={() => {
+                                setSliders(sourceSliders);
+                                setSuggestions({});
+                              }}
+                            >
+                              <span>
+                                {source.source_name === "F1Laps"
+                                  ? `${source.source_name} #${index + 1}`
+                                  : source.source_name}
+                              </span>
+                              <b>{source.lap_time_display}</b>
+                            </button>
+                            <a
+                              href={source.source_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              title="Open on F1Laps"
+                              aria-label={`Open ${source.source_name} on F1Laps`}
+                            >
+                              ↗
+                            </a>
+                          </div>
+                        );
+                      })}
+                </div>
+              )}
+            </section>
+          </>
+        )}
 
         {/* Another track, game or session starts a new conversation. The weather does not. */}
         {/* Turned off, it is only hidden, so the conversation is still there later. */}
@@ -714,8 +771,10 @@ export function App() {
               loaded.conditions.version,
               loaded.conditions.track_id,
               loaded.conditions.mode,
+              isRaceView ? "race-live" : "setup",
             ].join()}
             ref={engineer}
+            isRace={isRaceView}
             trackNotes={track.description}
             conditions={loaded.conditions}
             sliders={sliders}
@@ -736,7 +795,12 @@ export function App() {
         selected={conditions.track_id}
         canAddTracks={engineerOn}
         onAdded={selectAddedTrack}
-        onSelect={(track_id) => change({ track_id })}
+        onSelect={(track_id) => {
+          if (unrecognisedMod) {
+            void matchModTrack(track_id).catch(() => {});
+          }
+          change({ track_id });
+        }}
         onQuotaExhausted={() =>
           changeLayout(() => setEngineerKey("quota_exhausted"))
         }
