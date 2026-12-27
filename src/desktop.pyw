@@ -19,7 +19,7 @@ import winreg
 from pathlib import Path
 
 FROZEN = getattr(sys, "frozen", False)
-BUNDLE_FOLDER = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+BUNDLE_FOLDER = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
 PROJECT_FOLDER = Path(sys.executable).resolve().parent if FROZEN else BUNDLE_FOLDER
 ICON_FILE = BUNDLE_FOLDER / "src" / "frontend" / "dist" / "icon.ico"
 if not ICON_FILE.exists():

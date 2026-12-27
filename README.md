@@ -31,14 +31,14 @@
 
 ## Quick Start
 
-### Option 1: Standalone Windows `.exe` (no Python required)
+### Option 1: Standalone Windows bundle (no Python required)
 
-1. Download and extract `NoRiskFullPush-v1.1.2-win64.zip` from [GitHub Releases](https://github.com/zelario/no-risk-full-push/releases/latest).
-2. *(Optional)* To use the AI Race Engineer and Voice Radio, get a free [Gemini API key](https://aistudio.google.com/apikey), copy `.env.example` to `.env` next to `NoRiskFullPush.exe`, and add your key:
+1. Download and extract `NoRiskFullPush-v1.1.3-win64.zip` from [GitHub Releases](https://github.com/zelario/no-risk-full-push/releases/latest).
+2. *(Optional)* To use the AI Race Engineer and Voice Radio, get a free [Gemini API key](https://aistudio.google.com/apikey), copy `.env.example` to `.env` next to `NoRiskFullPush.bat`, and add your key:
    ```env
    GEMINI_API_KEY=your_api_key_here
    ```
-3. Open `NoRiskFullPush.exe`.
+3. Double-click `NoRiskFullPush.bat`.
 
 ### Option 2: Run with Python
 
@@ -51,9 +51,9 @@ Requires Windows 10/11, Python 3.13+, and [Node.js](https://nodejs.org/) (used o
    pip install -r requirements.txt
    ```
 2. *(Optional)* Copy `.env.example` to `.env` in the project root and add your `GEMINI_API_KEY`.
-3. Launch the app:
+3. Launch the app by double-clicking `NoRiskFullPush.bat` or running:
    ```bash
-   python desktop.pyw
+   python src/desktop.pyw
    ```
 
 > [!NOTE]
