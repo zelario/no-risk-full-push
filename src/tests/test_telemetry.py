@@ -1409,6 +1409,92 @@ class ReaderTest(unittest.TestCase):
         self.assertAlmostEqual(self.reader.session.laps[0].time, 90.45, places=2)
         self.assertTrue(self.reader.session.laps[0].is_clean)
 
+        # Return to TT garage after Lap 1, change setup, spawn on Lap 2, and receive
+        # delayed Packet 5 past 5% of track length (400m on 5412m): Lap 2 stays usable.
+        self.reader.read_packet(setup(front_wing=45))
+        self.reader.read_packet(lap_with_status(2, 120, pit_status=2, driver_status=0))
+        self.reader.read_packet(lap_with_status(2, -200, pit_status=0, driver_status=1))
+        for distance in range(0, 450, 100):
+            self.reader.read_packet(
+                lap_with_status(2, distance, pit_status=0, driver_status=1)
+            )
+            self.reader.read_packet(motion(4.0, 3.0))
+            self.reader.read_packet(
+                car_telemetry(220, 1.0, 0.1, 0.0, packet_format=2026)
+            )
+        self.reader.read_packet(setup(front_wing=48))
+        self.assertTrue(self.reader.lap_is_usable)
+        for distance in range(500, 5400, 150):
+            self.reader.read_packet(
+                lap_with_status(2, distance, pit_status=0, driver_status=1)
+            )
+            self.reader.read_packet(motion(4.0, 3.0))
+            self.reader.read_packet(
+                car_telemetry(200, 0.8, 0.2, 0.0, packet_format=2026)
+            )
+        self.reader.read_packet(
+            lap_with_status(3, 10, pit_status=0, driver_status=1, last_ms=89800)
+        )
+        self.assertEqual(len(self.reader.session.laps), 2)
+        self.assertEqual(self.reader.session.laps[1].lap_number, 2)
+        self.assertAlmostEqual(self.reader.session.laps[1].time, 89.8, places=2)
+
+    def test_race_mfd_adjustment_preserves_cumulative_stint_turn_metrics(self):
+        def setup_with(brake_bias: int = 55, diff_on: int = 80) -> bytes:
+            car = CAR_SETUP.pack(
+                31,
+                25,
+                diff_on,
+                45,
+                -3.5,
+                -2.0,
+                0.0,
+                0.1,
+                41,
+                8,
+                5,
+                9,
+                22,
+                47,
+                98,
+                brake_bias,
+                50,
+                22.0,
+                22.1,
+                28.5,
+                28.6,
+                0,
+                10.0,
+            )
+            return make_packet(
+                2026, 5, for_player(2026, car, CAR_SETUP.size) + bytes(4)
+            )
+
+        self.reader.read_packet(
+            session(
+                packet_format=2026,
+                session_type=15,
+                length=5543,
+                total_laps=11,
+                uid=1,
+            )
+        )
+        self.reader.read_packet(setup_with(brake_bias=55, diff_on=80))
+        for distance in range(0, 5543, 50):
+            if distance == 1500:
+                self.reader.read_packet(setup_with(brake_bias=54, diff_on=75))
+            self.reader.read_packet(damage((distance / 5543) * 3.0))
+            self.reader.read_packet(lap(1, distance, packet_format=2026))
+            self.reader.read_packet(motion(4.0, 3.0))
+            self.reader.read_packet(
+                car_telemetry(150, 1.0, 0.5, 0.0, packet_format=2026)
+            )
+        self.reader.read_packet(lap(2, 10, last_ms=92000, packet_format=2026))
+        race = self.reader.get_state(True).race
+        self.assertEqual(len(self.reader.stint_turn_tables), 1)
+        self.assertGreater(len(race.turn_metrics), 0)
+        self.assertTrue(any((m.wear_delta_percent or 0) > 0 for m in race.turn_metrics))
+
 
 if __name__ == "__main__":
     unittest.main()

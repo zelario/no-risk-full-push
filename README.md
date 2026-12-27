@@ -25,7 +25,7 @@
 - **AI race engineer:** Tell it what the car is doing (for example, *"understeer on entry in turn 7"*) and it checks your telemetry, separates driving errors from setup issues, and suggests concrete slider changes.
 - **Hands-free voice radio:** Talk to your engineer while driving fullscreen using a keyboard key or controller button, and hear the answer back in your headset.
 - **Mod tracks & setup adaptation:** Builds a starting setup for mod tracks (like Portimão, Sepang, or Mugello) by matching them to official circuits, and adapts any dry Time Trial setup for **Race** or **Wet** conditions on demand.
-- **Live setup sync & presets:** Mirrors your in-game car setup automatically and lets you save and reload your own presets under **My setups**.
+- **Live setup sync & import/export:** Mirrors your in-game car setup automatically and lets you import or export setups directly from the Setup panel.
 - **Live Race Hub (F1 25 & F1 26):** Switches automatically during Race and Sprint sessions to show live pace-loss and tyre-wear corner maps, F1 26 super-clipping & live-vs-average battery curves, F1 25 multi-lap reserve trends, rain forecast, SC/VSC/Red Flag protection, and a dedicated parc-fermé AI race engineer.
 - **Team-matched accent colours:** Automatically adapts the UI accent colour to your in-game car livery or any team theme in Settings.
 
@@ -33,7 +33,7 @@
 
 ### Option 1: Standalone Windows `.exe` (no Python required)
 
-1. Download and extract `NoRiskFullPush-v1.1.1-win64.zip` from [GitHub Releases](https://github.com/zelario/no-risk-full-push/releases/latest).
+1. Download and extract `NoRiskFullPush-v1.1.2-win64.zip` from [GitHub Releases](https://github.com/zelario/no-risk-full-push/releases/latest).
 2. *(Optional)* To use the AI Race Engineer and Voice Radio, get a free [Gemini API key](https://aistudio.google.com/apikey), copy `.env.example` to `.env` next to `NoRiskFullPush.exe`, and add your key:
    ```env
    GEMINI_API_KEY=your_api_key_here
@@ -110,7 +110,7 @@ Your message appears in the chat and the engineer replies by voice while you sta
 
 When you pick a mod track, the app compares its corners, straights, braking, and traction with official circuits and gives you a starting setup from the closest match. If your circuit is not listed, choose **Other** and tell the engineer which track you are driving.
 
-With the AI engineer enabled, click **Adjust** on the Setup panel and use the **Race** or **Wet** buttons under *Adapt setup* to adapt a dry Time Trial setup for a race stint or rain.
+With the AI engineer enabled, ask it to adapt a dry Time Trial setup for a race stint or rain.
 
 ## Real-World Example: Nurburgring A/B Test
 

@@ -71,39 +71,67 @@ function selectCornerTicks(
   return picked.sort((a, b) => a.progress - b.progress);
 }
 
+function buildLapTicks(
+  minLap: number,
+  maxLap: number,
+  maxTicks: number,
+): number[] {
+  const span = maxLap - minLap;
+  if (span <= 0) return [minLap];
+  const rawStep = Math.ceil(span / Math.max(1, maxTicks - 1));
+  const niceSteps = [1, 2, 5, 10, 15, 20];
+  const step = niceSteps.find((s) => s >= rawStep) ?? rawStep;
+  const ticks: number[] = [minLap];
+  const start = step === 1 ? minLap + 1 : Math.ceil((minLap + 1) / step) * step;
+  const minEdgeGap = Math.max(1, Math.round(step * 0.45));
+  for (let lapNum = start; lapNum < maxLap; lapNum += step) {
+    if (lapNum - minLap >= minEdgeGap && maxLap - lapNum >= minEdgeGap) {
+      ticks.push(lapNum);
+    }
+  }
+  ticks.push(maxLap);
+  return ticks;
+}
+
 function BatteryRaceTrend({
   history,
   reservePercent,
+  totalLaps,
 }: {
   history: ErsLapPoint[];
   reservePercent: number;
+  totalLaps: number;
 }) {
-  if (history.length < 2) {
-    return (
-      <div className="ers-trace-empty">
-        Multi-lap battery trend appears after 2 completed laps.
-      </div>
-    );
-  }
+  const minLap = 1;
+  const maxRecorded = history.length
+    ? Math.max(...history.map((pt) => pt.lap_number))
+    : 1;
+  const maxLap = Math.max(2, totalLaps > 0 ? totalLaps : maxRecorded);
+  const points = history
+    .filter((pt) => pt.lap_number >= minLap && pt.lap_number <= maxLap)
+    .sort((a, b) => a.lap_number - b.lap_number);
 
-  const recent = history.slice(-15);
-  const minLap = recent[0].lap_number;
-  const maxLap = Math.max(minLap + 1, recent[recent.length - 1].lap_number);
   const xFrac = (lapNum: number) =>
     (lapNum - minLap) / Math.max(1, maxLap - minLap);
   const yPct = (pct: number) => 100 - Math.min(Math.max(pct, 0), 100);
 
-  const linePath = recent
-    .map(
-      (pt, index) =>
-        `${index ? "L" : "M"}${(xFrac(pt.lap_number) * 1000).toFixed(1)} ${yPct(pt.store_percent).toFixed(1)}`,
-    )
-    .join(" ");
+  const hasLine = points.length >= 2;
+  const linePath = hasLine
+    ? points
+        .map(
+          (pt, index) =>
+            `${index ? "L" : "M"}${(xFrac(pt.lap_number) * 1000).toFixed(1)} ${yPct(pt.store_percent).toFixed(1)}`,
+        )
+        .join(" ")
+    : "";
 
-  const firstX = (xFrac(recent[0].lap_number) * 1000).toFixed(1);
-  const lastX = (xFrac(recent[recent.length - 1].lap_number) * 1000).toFixed(1);
-  const areaPath = `${linePath} L${lastX} 100 L${firstX} 100 Z`;
-  const anyCeiling = recent.some((pt) => pt.hit_ceiling);
+  const firstX = hasLine ? (xFrac(points[0].lap_number) * 1000).toFixed(1) : "";
+  const lastX = hasLine
+    ? (xFrac(points[points.length - 1].lap_number) * 1000).toFixed(1)
+    : "";
+  const areaPath = hasLine ? `${linePath} L${lastX} 100 L${firstX} 100 Z` : "";
+  const anyCeiling = points.some((pt) => pt.hit_ceiling);
+  const xTicks = buildLapTicks(minLap, maxLap, 5);
 
   return (
     <div className="ers-trace-wrap">
@@ -148,14 +176,16 @@ function BatteryRaceTrend({
                 vectorEffect="non-scaling-stroke"
               />
             )}
-            <path className="ers-trace-area" d={areaPath} />
-            <path
-              className="ers-trace-line"
-              d={linePath}
-              vectorEffect="non-scaling-stroke"
-            />
+            {hasLine && <path className="ers-trace-area" d={areaPath} />}
+            {hasLine && (
+              <path
+                className="ers-trace-line"
+                d={linePath}
+                vectorEffect="non-scaling-stroke"
+              />
+            )}
           </svg>
-          {recent.map((pt) => (
+          {points.map((pt) => (
             <span
               key={pt.lap_number}
               className="ers-trend-dot"
@@ -172,20 +202,21 @@ function BatteryRaceTrend({
           ))}
         </div>
         <div className="ers-x-axis" aria-hidden>
-          <span
-            className="ers-x-tick"
-            data-align="start"
-            style={{ left: "0%" }}
-          >
-            L{minLap}
-          </span>
-          <span
-            className="ers-x-tick"
-            data-align="end"
-            style={{ left: "100%" }}
-          >
-            L{maxLap}
-          </span>
+          {xTicks.map((lapNum) => {
+            const frac = xFrac(lapNum);
+            const align =
+              frac <= 0.02 ? "start" : frac >= 0.98 ? "end" : "center";
+            return (
+              <span
+                key={lapNum}
+                className="ers-x-tick"
+                data-align={align}
+                style={{ left: `${(frac * 100).toFixed(2)}%` }}
+              >
+                L{lapNum}
+              </span>
+            );
+          })}
         </div>
       </div>
     </div>
@@ -415,10 +446,12 @@ function BatteryLapProfile({
 export const BatteryCard = memo(
   function BatteryCard({
     ers,
+    totalLaps = 0,
     corners = [],
     outlineCount = 0,
   }: {
     ers: ErsAdvice | null;
+    totalLaps?: number;
     corners?: Corner[];
     outlineCount?: number;
   }) {
@@ -491,6 +524,7 @@ export const BatteryCard = memo(
           <BatteryRaceTrend
             history={ers.lap_history}
             reservePercent={ers.target_reserve_percent}
+            totalLaps={totalLaps}
           />
         ) : (
           <BatteryLapProfile
@@ -533,6 +567,7 @@ export const BatteryCard = memo(
     );
   },
   (prev, next) =>
+    prev.totalLaps === next.totalLaps &&
     prev.outlineCount === next.outlineCount &&
     prev.corners === next.corners &&
     JSON.stringify(prev.ers) === JSON.stringify(next.ers),

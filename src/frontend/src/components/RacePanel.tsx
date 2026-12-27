@@ -47,7 +47,7 @@ const LapChart = memo(
     laps: RaceLapPoint[];
     totalLaps: number;
   }) {
-    if (laps.length === 0) {
+    if (laps.length === 0 && totalLaps <= 0) {
       return (
         <div className="race-chart-empty">
           Complete at least 1 race lap to plot lap times.
@@ -61,20 +61,23 @@ const LapChart = memo(
     const plotW = width - pad.left - pad.right;
     const plotH = height - pad.top - pad.bottom;
 
-    const minLap = Math.min(...laps.map((lap) => lap.lap_number));
-    const maxRecorded = Math.max(...laps.map((lap) => lap.lap_number));
+    const minLap = 1;
+    const maxRecorded = laps.length
+      ? Math.max(...laps.map((lap) => lap.lap_number))
+      : 1;
     const maxLap = Math.max(
-      minLap + 1,
-      totalLaps > 0 ? Math.min(totalLaps, maxRecorded) : maxRecorded,
+      2,
+      totalLaps > 0 ? Math.max(totalLaps, maxRecorded) : maxRecorded,
     );
 
     // Scale Y-axis from clean laps so slow SC/VSC/pit/standing-start laps never squash racing pace.
     const cleanLaps = laps.filter((lap) => lap.is_clean);
+    const hasLaps = laps.length > 0;
     const scaleTimes = (cleanLaps.length > 0 ? cleanLaps : laps).map(
       (lap) => lap.time_s,
     );
-    const rawMin = Math.min(...scaleTimes);
-    const rawMax = Math.max(...scaleTimes);
+    const rawMin = hasLaps ? Math.min(...scaleTimes) : 80;
+    const rawMax = hasLaps ? Math.max(...scaleTimes) : 90;
     const span = Math.max(1.2, rawMax - rawMin);
     const minTime = rawMin - span * 0.14;
     const maxTime = rawMax + span * 0.14;
@@ -98,12 +101,17 @@ const LapChart = memo(
       (share) => minTime + (maxTime - minTime) * share,
     );
     const lapSpan = maxLap - minLap;
-    const step = lapSpan <= 8 ? 1 : lapSpan <= 16 ? 2 : 5;
-    const xTicks: number[] = [];
-    for (let lapNum = minLap; lapNum <= maxLap; lapNum += step) {
-      xTicks.push(lapNum);
+    const step = lapSpan <= 8 ? 1 : lapSpan <= 18 ? 2 : lapSpan <= 36 ? 5 : 10;
+    const xTicks: number[] = [minLap];
+    const firstTick =
+      step === 1 ? minLap + 1 : Math.ceil((minLap + 1) / step) * step;
+    const minEdgeGap = Math.max(1, Math.round(step * 0.45));
+    for (let lapNum = firstTick; lapNum < maxLap; lapNum += step) {
+      if (lapNum - minLap >= minEdgeGap && maxLap - lapNum >= minEdgeGap) {
+        xTicks.push(lapNum);
+      }
     }
-    if (xTicks.at(-1) !== maxLap) xTicks.push(maxLap);
+    xTicks.push(maxLap);
 
     return (
       <svg
@@ -124,14 +132,16 @@ const LapChart = memo(
                 x2={width - pad.right}
                 y2={y}
               />
-              <text
-                className="chart-axis"
-                x={pad.left - 8}
-                y={y + 4}
-                textAnchor="end"
-              >
-                {formatLap(value, 1)}
-              </text>
+              {hasLaps && (
+                <text
+                  className="chart-axis"
+                  x={pad.left - 8}
+                  y={y + 4}
+                  textAnchor="end"
+                >
+                  {formatLap(value, 1)}
+                </text>
+              )}
             </g>
           );
         })}
@@ -306,6 +316,7 @@ export function RacePanel({
         <div className="race-side">
           <BatteryCard
             ers={ers}
+            totalLaps={race?.total_laps ?? 0}
             corners={track.corners}
             outlineCount={track.outline.length}
           />

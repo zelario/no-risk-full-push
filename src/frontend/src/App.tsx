@@ -78,7 +78,6 @@ export function App() {
   );
   const [offline, setOffline] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  const [adjusting, setAdjusting] = useState(false); // the setup opens with its sliders, and the track makes room
   const [saving, setSaving] = useState(false);
   const [saveName, setSaveName] = useState("");
   const [chosenTurn, setChosenTurn] = useState<string | null>(null);
@@ -398,7 +397,7 @@ export function App() {
   const usesReferences = baseline.notices.includes("reference_tracks");
   // Custom "Other" tracks have no map or turn data, so they are setup-only.
   const isCustom = track.is_custom;
-  const setupOpen = adjusting || isCustom;
+  const setupOpen = isCustom;
   const gameTrack = isCustom ? null : (telemetry?.track_id ?? null);
   const unrecognisedMod = Boolean(
     telemetry?.receiving &&
@@ -613,7 +612,7 @@ export function App() {
                       clearAgentSuggestions().catch(() => {});
                     }}
                   >
-                    Clear suggestions
+                    Clear
                   </button>
                   <button
                     data-visible={canUseGameSetup}
@@ -636,28 +635,16 @@ export function App() {
                       >
                         Save
                       </button>
-                      <button onClick={() => filePicker.current?.click()}>
-                        Import
-                      </button>
-                      <button
-                        onClick={() =>
-                          downloadSetup(loaded.conditions, sliders)
-                        }
-                      >
-                        Export
-                      </button>
                     </>
                   )}
-                  {!isCustom && (
-                    <button
-                      aria-expanded={adjusting}
-                      onClick={() =>
-                        changeLayout(() => setAdjusting(!adjusting))
-                      }
-                    >
-                      {adjusting ? "Done" : "Adjust"}
-                    </button>
-                  )}
+                  <button onClick={() => filePicker.current?.click()}>
+                    Import
+                  </button>
+                  <button
+                    onClick={() => downloadSetup(loaded.conditions, sliders)}
+                  >
+                    Export
+                  </button>
                   <input
                     ref={filePicker}
                     type="file"

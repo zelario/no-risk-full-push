@@ -174,6 +174,17 @@ LIVE_UPDATE_METRES = 50  # how often the live view is measured again
 LARGEST_GAP_METRES = (
     25  # with a bigger hole in the samples, that part of the track was not driven
 )
+# Sliders adjusted live on the MFD or automatically by tyre compound swaps during a race.
+RACE_LIVE_SLIDERS = frozenset(
+    {
+        "brake_bias",
+        "diff_on_throttle",
+        "fl_pressure",
+        "fr_pressure",
+        "rl_pressure",
+        "rr_pressure",
+    }
+)
 
 
 class LapTables(BaseModel):
@@ -404,6 +415,7 @@ class TelemetryReader:
         self.motion = None
         self.wear = None
         self.on_track = False
+        self.left_garage_pending_setup = False
         self.ers_store_pct: float | None = None
         self.ers_deploy_mode_code = 1
         self.ers_harvested_mguk_mj = 0.0
@@ -826,8 +838,11 @@ class TelemetryReader:
             self.lap_had_pit = True
         if not self.on_track:
             self.lap_is_usable = False
+            if self.mode == "tt":
+                self.left_garage_pending_setup = True
 
     def finish_lap(self, lap_time: float) -> None:
+        self.left_garage_pending_setup = False
         self.last_lap = round(lap_time, 3) if lap_time > 0 else None
         max_wear = round(max(self.wear), 1) if self.wear else None
         previous_wear = self.race_laps[-1].max_wear_percent if self.race_laps else None
@@ -957,6 +972,7 @@ class TelemetryReader:
         started_at_the_line = (
             self.samples and self.samples[0]["distance"] < 0.05 * self.track_length
         )
+        recorded = False
         if self.lap_is_usable and started_at_the_line and lap_time > 0:
             self.laps.append(
                 {
@@ -975,6 +991,22 @@ class TelemetryReader:
             )
             self.summary = summarise_laps(list(self.laps))
             self.record_lap(self.laps[-1])
+            recorded = True
+        if (
+            self.is_race_session
+            and not recorded
+            and is_clean
+            and lap_time > 0
+            and self.live.turns
+        ):
+            # Keep cumulative stint corner metrics even if a mid-lap hiccup skipped record_lap.
+            self.stint_turn_tables = [
+                (num, turns)
+                for num, turns in self.stint_turn_tables
+                if num != completed_lap_num
+            ]
+            self.stint_turn_tables.append((completed_lap_num, list(self.live.turns)))
+            self._race_dirty = True
 
     def record_lap(self, lap: dict) -> None:
         """Add a complete lap to the session."""
@@ -1035,18 +1067,33 @@ class TelemetryReader:
             name: snap_slider(name, value) for name, value in zip(names, setup) if name
         }
         if setup[14]:  # all zeros when the game has no setup to show
-            setup_changed = self.setup is not None and self.setup.model_dump() != values
+            previous_values = self.setup.model_dump() if self.setup is not None else None
+            changed_sliders = (
+                {
+                    name
+                    for name, value in values.items()
+                    if previous_values[name] != value
+                }
+                if previous_values is not None
+                else set()
+            )
+            setup_changed = bool(changed_sliders)
             self.setup = SetupSliders(**values)
-            if setup_changed:  # laps driven with another setup would mislead
+            live_race_tweak = self.is_race_session and changed_sliders.issubset(
+                RACE_LIVE_SLIDERS
+            )
+            if setup_changed and not live_race_tweak:  # laps driven with another setup would mislead
                 self.laps.clear()
                 self.summary = None
                 early_on_straight = (
                     self.track_length > 0
                     and self.lap_distance < 0.05 * self.track_length
                 )
+                garage_delayed = self.left_garage_pending_setup
+                self.left_garage_pending_setup = False
                 # Packet 5 arrives at ~1-2 Hz, so after changing setup in the TT garage it
-                # often lands on the start/finish straight of the new lap; keep that lap usable.
-                if self.on_track and not early_on_straight:
+                # often lands well after the start/finish line of the new lap; keep that lap usable.
+                if self.on_track and not early_on_straight and not garage_delayed:
                     self.samples = []
                     self.clear_live_view()
                     self.lap_is_usable = False
