@@ -4,6 +4,7 @@ import asyncio
 import json
 import uuid
 from contextlib import asynccontextmanager
+from typing import Literal
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
@@ -26,6 +27,7 @@ from src.data_loader import (
 )
 from src.engineer import (
     ChatMessage,
+    EngineerDepth,
     EngineerError,
     EngineerReply,
     KeyState,
@@ -34,6 +36,7 @@ from src.engineer import (
 )
 from src.interpolator import compute_weighted_baseline
 from src.models import (
+    SLIDERS,
     CarSetup,
     GameVersion,
     InterpolationBaseline,
@@ -42,6 +45,7 @@ from src.models import (
     SetupSliders,
     TrackProfile,
     Weather,
+    snap_slider,
 )
 from src.radio import (
     AudioDevice,
@@ -66,6 +70,8 @@ load_dotenv(APP_FOLDER / ".env")
 tracks = load_all_tracks()
 telemetry = TelemetryReader(tracks)
 radio = RadioController(tracks, telemetry)
+agent_suggestions: "AgentSuggestionsState | None" = None
+_next_suggestion_id = 0
 
 
 @asynccontextmanager
@@ -111,6 +117,28 @@ class EngineerRequest(BaselineRequest):
     setup: SetupSliders
     messages: list[ChatMessage] = Field(min_length=1, max_length=20)
     use_telemetry: bool = False
+    depth: EngineerDepth = "fast"
+
+
+class AgentSuggestionItem(BaseModel):
+    slider: Literal[tuple(SLIDERS)]
+    value: float
+    reason: str = Field(default="", max_length=300)
+
+
+class AgentSuggestionsRequest(BaseModel):
+    version: GameVersion
+    track_id: str
+    changes: list[AgentSuggestionItem] = Field(default_factory=list, max_length=20)
+    note: str = Field(default="", max_length=500)
+
+
+class AgentSuggestionsState(BaseModel):
+    suggestion_id: int
+    version: GameVersion
+    track_id: str
+    changes: list[AgentSuggestionItem]
+    note: str = ""
 
 
 class OtherTrackRequest(BaseModel):
@@ -267,6 +295,7 @@ def talk_to_engineer(request: EngineerRequest) -> EngineerReply:
             summary,
             lap_tables,
             race_state=race_state,
+            depth=request.depth,
         )
     except EngineerError as error:
         raise HTTPException(503, error.code) from error
@@ -314,6 +343,123 @@ def get_lap_trace(number: int) -> LapTrace:
     if not 1 <= number <= len(laps):
         raise HTTPException(404, "lap_not_found")
     return laps[number - 1].trace
+
+
+@app.get("/api/agent/context")
+def get_agent_context() -> dict:
+    """Return a complete, deterministic session and telemetry snapshot."""
+    version = telemetry.version or radio.context.version
+    track_id = telemetry.effective_track_id() or radio.context.track_id
+    mode = telemetry.mode or radio.context.mode
+    weather = telemetry.weather or radio.context.weather
+    setup = telemetry.setup or radio.context.setup
+    track = tracks.get(track_id) if track_id else None
+    session_data = None
+    if telemetry.session is not None:
+        session_data = {
+            "version": telemetry.session.version,
+            "track_id": telemetry.session.track_id,
+            "session_type": telemetry.session.session_type,
+            "lap_count": len(telemetry.session.laps),
+            "laps": [
+                {
+                    "lap_number": lap.lap_number,
+                    "time": lap.time,
+                    "stint": lap.stint,
+                    "is_clean": lap.is_clean,
+                    "summary": lap.summary.model_dump() if lap.summary else None,
+                }
+                for lap in telemetry.session.laps
+            ],
+            "stint_history": telemetry.session.setup_history(setup),
+            "stint_turn_deltas": telemetry.session.stint_turn_deltas(),
+            "average": telemetry.session.average.model_dump(),
+        }
+    reference_setups: list[dict] = []
+    if version and track_id:
+        matches = sorted(
+            (
+                row
+                for row in load_setups(version)
+                if (row.track_id, row.mode, row.weather) == (track_id, mode, weather)
+            ),
+            key=lambda row: row.lap_time_sec or float("inf"),
+        )[:6]
+        reference_setups = [
+            {
+                "lap_time_display": row.lap_time_display,
+                "source_name": row.source_name,
+                "sliders": {name: getattr(row, name) for name in SLIDERS},
+            }
+            for row in matches
+        ]
+    race_state = telemetry.build_race_state()
+    return {
+        "receiving": telemetry.packet_count > 0,
+        "version": version,
+        "track_id": track_id,
+        "mode": mode,
+        "weather": weather,
+        "track": (
+            track.model_dump(
+                include={
+                    "track_id",
+                    "name",
+                    "country",
+                    "length_km",
+                    "is_mod",
+                    "description",
+                }
+            )
+            if track
+            else None
+        ),
+        "current_setup": setup.model_dump() if setup else None,
+        "session": session_data,
+        "live": {
+            "lap_time": telemetry.lap_time,
+            "last_lap": telemetry.last_lap,
+            "latest_turn": telemetry.latest_turn,
+            **telemetry.live.model_dump(),
+        },
+        "race": race_state.model_dump() if race_state else None,
+        "reference_setups": reference_setups,
+        "active_suggestions": (
+            agent_suggestions.model_dump() if agent_suggestions else None
+        ),
+    }
+
+
+@app.post("/api/agent/suggestions")
+def push_agent_suggestions(request: AgentSuggestionsRequest) -> AgentSuggestionsState:
+    """Highlight pushed setup suggestions directly on the UI sliders."""
+    global agent_suggestions, _next_suggestion_id
+    if request.track_id not in tracks:
+        raise HTTPException(404, "unknown_track")
+    deduped: dict[str, AgentSuggestionItem] = {}
+    for item in request.changes:
+        deduped[item.slider] = AgentSuggestionItem(
+            slider=item.slider,
+            value=snap_slider(item.slider, item.value),
+            reason=item.reason.strip(),
+        )
+    _next_suggestion_id += 1
+    agent_suggestions = AgentSuggestionsState(
+        suggestion_id=_next_suggestion_id,
+        version=request.version,
+        track_id=request.track_id,
+        changes=list(deduped.values()),
+        note=request.note.strip(),
+    )
+    return agent_suggestions
+
+
+@app.delete("/api/agent/suggestions")
+def clear_agent_suggestions() -> dict[str, bool]:
+    """Clear active pushed setup suggestions."""
+    global agent_suggestions
+    agent_suggestions = None
+    return {"ok": True}
 
 
 @app.get("/api/radio")
@@ -380,6 +526,9 @@ async def stream_telemetry(socket: WebSocket) -> None:
                 clock() - last_packet_time < SECONDS_WITHOUT_PACKETS
             ).model_dump()
             payload["radio"] = radio.get_state().model_dump()
+            payload["agent_suggestions"] = (
+                agent_suggestions.model_dump() if agent_suggestions else None
+            )
             message = json.dumps(payload)
             if message != last_sent:
                 await socket.send_text(message)

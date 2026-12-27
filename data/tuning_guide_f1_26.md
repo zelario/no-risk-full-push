@@ -13,6 +13,7 @@ Sources: [Traxion review](https://traxion.gg/f1-25-2026-season-pack-review/), [G
 ## Rule out driving and energy first
 - Slow on a straight may be an empty battery or a missed Straight Mode, not too much wing.
 - Lifting early before a corner closes Straight Mode, which also looks like missing top speed.
+- Because Straight Mode flattens both wings on straights and MGU-K deployment tapers at high speed, dropping wing levels often adds little or no top speed once you reach the track's Straight Mode ceiling. Always verify `top_speed` across earlier setups before trimming more wing: if lower wings added 0 to 1 km/h and hurt cornering grip, bring wing back up with a clear front-to-rear split.
 
 ## Symptom to first change
 The slider effects are general car behaviour and are assumed to work as in F1 25. This table is a starting point, not measured data. Prefer what the F1 26 setups of similar tracks do.

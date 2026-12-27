@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import {
+  clearAgentSuggestions,
   deleteMySetup,
   getBaseline,
   getLapTrace,
@@ -14,6 +15,7 @@ import {
   syncRadioContext,
   type Baseline,
   type Change,
+  type EngineerDepth,
   type EngineerKey,
   type LapView,
   type SavedSetup,
@@ -71,6 +73,9 @@ export function App() {
   const [engineerWanted, setEngineerWanted] = useState(
     localStorage.getItem("engineer") !== "off",
   );
+  const [engineerDepth, setEngineerDepth] = useState<EngineerDepth>(() =>
+    localStorage.getItem("engineer_depth") === "deep" ? "deep" : "fast",
+  );
   const [offline, setOffline] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [adjusting, setAdjusting] = useState(false); // the setup opens with its sliders, and the track makes room
@@ -86,6 +91,7 @@ export function App() {
   const gameSession = useRef(""); // the last one seen in the game
   const keepsSetup = useRef(false); // the next base setup does not replace the sliders
   const lastGameSetup = useRef<Sliders | null>(null); // last setup synced from the game via UDP
+  const lastAgentSuggestionId = useRef(0);
   const filePicker = useRef<HTMLInputElement>(null);
   const picker = useRef<HTMLDialogElement>(null);
   const engineer = useRef<EngineerHandle>(null);
@@ -186,6 +192,33 @@ export function App() {
     }
   }, [liveGameSetup, liveMatchesShown]);
 
+  // Apply setup suggestions pushed via /api/agent/suggestions.
+  const externalSuggestions = telemetry?.agent_suggestions ?? null;
+  useEffect(() => {
+    if (!externalSuggestions) {
+      lastAgentSuggestionId.current = 0;
+      return;
+    }
+    if (
+      !loaded ||
+      externalSuggestions.suggestion_id <= lastAgentSuggestionId.current
+    ) {
+      return;
+    }
+    if (
+      externalSuggestions.version !== loaded.conditions.version ||
+      externalSuggestions.track_id !== loaded.conditions.track_id
+    ) {
+      return;
+    }
+    lastAgentSuggestionId.current = externalSuggestions.suggestion_id;
+    setSuggestions(
+      Object.fromEntries(
+        externalSuggestions.changes.map(({ slider, value }) => [slider, value]),
+      ),
+    );
+  }, [externalSuggestions, loaded]);
+
   // Keep the backend radio aligned with the track and setup currently shown on screen.
   useEffect(() => {
     if (!loaded || !sliders) return;
@@ -252,6 +285,11 @@ export function App() {
   function switchEngineer(on: boolean) {
     localStorage.setItem("engineer", on ? "on" : "off");
     changeLayout(() => setEngineerWanted(on));
+  }
+
+  function switchEngineerDepth(depth: EngineerDepth) {
+    localStorage.setItem("engineer_depth", depth);
+    setEngineerDepth(depth);
   }
 
   async function importSetup(file: File) {
@@ -432,6 +470,8 @@ export function App() {
           engineerKey={engineerKey}
           engineerOn={engineerOn}
           onEngineer={switchEngineer}
+          engineerDepth={engineerDepth}
+          onEngineerDepth={switchEngineerDepth}
           teamKey={telemetry?.team_key ?? null}
           teamColor={telemetry?.team_color ?? null}
         />
@@ -566,6 +606,16 @@ export function App() {
                 <h2 id="setup-title">Setup</h2>
                 <div className="panel-actions">
                   <button
+                    data-visible={Object.keys(suggestions).length > 0}
+                    title="Clear highlighted setup suggestions"
+                    onClick={() => {
+                      setSuggestions({});
+                      clearAgentSuggestions().catch(() => {});
+                    }}
+                  >
+                    Clear suggestions
+                  </button>
+                  <button
                     data-visible={canUseGameSetup}
                     title="Copy the setup of the car in the game"
                     onClick={() => gameSetup && setSliders(gameSetup)}
@@ -660,7 +710,7 @@ export function App() {
               )}
               <SetupSheet
                 sliders={sliders}
-                suggestions={engineerOn ? suggestions : {}}
+                suggestions={suggestions}
                 onChange={changeSlider}
                 onAdapt={
                   setupOpen && engineerOn
@@ -775,6 +825,7 @@ export function App() {
             ].join()}
             ref={engineer}
             isRace={isRaceView}
+            depth={engineerDepth}
             trackNotes={track.description}
             conditions={loaded.conditions}
             sliders={sliders}

@@ -23,8 +23,12 @@ class TelemetrySummary(BaseModel):
     balance_slow: float | None
     balance_medium: float | None
     balance_fast: float | None
-    wheel_spin_percent: float  # share of the time on throttle with the rear wheels spinning
-    front_lock_percent: float  # share of the time on the brakes with a front wheel locking
+    wheel_spin_percent: (
+        float  # share of the time on throttle with the rear wheels spinning
+    )
+    front_lock_percent: (
+        float  # share of the time on the brakes with a front wheel locking
+    )
     rear_lock_percent: float
     top_speed: int  # km/h
     tyre_temperatures: list[int]  # inner, FL FR RL RR
@@ -33,19 +37,25 @@ class TelemetrySummary(BaseModel):
 
 class TurnBalance(BaseModel):
     turn: str
-    phase: Literal["entry", "exit"]  # before or after the apex, whichever is further from neutral
+    phase: Literal[
+        "entry", "exit"
+    ]  # before or after the apex, whichever is further from neutral
     balance: float  # raw front minus rear slip angle in degrees
     deviation: float  # balance minus the neutral offset for this speed and game version
 
 
-def turn_severity(row: dict, phase: Literal["entry", "exit"], deviation: float) -> float:
+def turn_severity(
+    row: dict, phase: Literal["entry", "exit"], deviation: float
+) -> float:
     """Weigh deviation from neutral by corner speed so fast corners outrank small hairpins."""
     speed = row.get(f"{phase}_speed_kmh") or row.get("apex_speed_kmh")
     weight = 0.5 + speed / (2 * REFERENCE_SPEED_KMH) if speed else 1.0
     return abs(deviation) * weight
 
 
-def find_worst_turns(turns: list[dict], version: GameVersion | None = None) -> list[TurnBalance]:
+def find_worst_turns(
+    turns: list[dict], version: GameVersion | None = None
+) -> list[TurnBalance]:
     """Return the turns where imbalance costs the most, each with its worst phase."""
     worst = []
     for row in turns:
@@ -56,11 +66,22 @@ def find_worst_turns(turns: list[dict], version: GameVersion | None = None) -> l
                 continue
             speed = row.get("apex_speed_kmh") or row.get(f"{phase}_speed_kmh") or 0
             deviation = round(raw - neutral_offset(speed, version), 2)
-            phases.append((turn_severity(row, phase, deviation),
-                           TurnBalance(turn=row["turn"], phase=phase, balance=raw, deviation=deviation)))
+            phases.append(
+                (
+                    turn_severity(row, phase, deviation),
+                    TurnBalance(
+                        turn=row["turn"], phase=phase, balance=raw, deviation=deviation
+                    ),
+                )
+            )
         if phases:
             worst.append(max(phases, key=lambda entry: entry[0]))
-    return [turn for _, turn in sorted(worst, key=lambda entry: entry[0], reverse=True)[:WORST_TURNS]]
+    return [
+        turn
+        for _, turn in sorted(worst, key=lambda entry: entry[0], reverse=True)[
+            :WORST_TURNS
+        ]
+    ]
 
 
 class LapView(BaseModel):
@@ -89,10 +110,15 @@ class LapTrace(BaseModel):
 
 
 def make_trace(lap: Lap, length: float) -> LapTrace:
-    return LapTrace(step_m=STEP_METRES, length_m=length, time=[round(point["time"], 3) for point in lap],
-                    speed=[round(point["speed"]) for point in lap], gear=[point["gear"] for point in lap],
-                    throttle=[round(point["throttle"], 2) for point in lap],
-                    brake=[round(point["brake"], 2) for point in lap])
+    return LapTrace(
+        step_m=STEP_METRES,
+        length_m=length,
+        time=[round(point["time"], 3) for point in lap],
+        speed=[round(point["speed"]) for point in lap],
+        gear=[point["gear"] for point in lap],
+        throttle=[round(point["throttle"], 2) for point in lap],
+        brake=[round(point["brake"], 2) for point in lap],
+    )
 
 
 class LapRecord(LapView):
@@ -102,7 +128,9 @@ class LapRecord(LapView):
     is_clean: bool = True
     max_wear_percent: float | None = None
     compound: str | None = None
-    setup: SetupSliders | None = Field(exclude=True)  # None when the game did not send it
+    setup: SetupSliders | None = Field(
+        exclude=True
+    )  # None when the game did not send it
     trace: LapTrace = Field(exclude=True)  # big, so the interface asks for it apart
 
 
@@ -111,7 +139,9 @@ class Session(BaseModel):
 
     version: GameVersion
     track_id: str | None  # None for a mod track that the app does not know
-    session_type: int  # the number the game uses for practice, qualifying, race or time trial
+    session_type: (
+        int  # the number the game uses for practice, qualifying, race or time trial
+    )
     laps: list[LapRecord] = []
 
     def laps_with_last_setup(self) -> list[LapRecord]:
@@ -127,7 +157,9 @@ class Session(BaseModel):
             else:
                 blocks.append((lap.setup, [lap]))
         has_prior_change = len(blocks) >= 2 or (
-            len(blocks) == 1 and current_setup is not None and blocks[0][0] != current_setup
+            len(blocks) == 1
+            and current_setup is not None
+            and blocks[0][0] != current_setup
         )
         if not has_prior_change:
             return []
@@ -139,28 +171,76 @@ class Session(BaseModel):
             elif previous_setup is not None and block_setup is not None:
                 changed = [
                     f"{name} {getattr(previous_setup, name):g}->{getattr(block_setup, name):g}"
-                    for name in SLIDERS if getattr(previous_setup, name) != getattr(block_setup, name)
+                    for name in SLIDERS
+                    if getattr(previous_setup, name) != getattr(block_setup, name)
                 ]
                 diff = "; ".join(changed) if changed else "none"
             else:
                 diff = "unknown"
             summary = average_views(block_laps).summary
-            rows.append({
-                "block": index,
-                "laps": len(block_laps),
-                "best_lap_s": min(lap.time for lap in block_laps),
-                "mean_lap_s": round(statistics.fmean(lap.time for lap in block_laps), 3),
-                "top_speed": summary.top_speed if summary else None,
-                "balance_slow": summary.balance_slow if summary else None,
-                "balance_medium": summary.balance_medium if summary else None,
-                "balance_fast": summary.balance_fast if summary else None,
-                "wheel_spin_percent": summary.wheel_spin_percent if summary else None,
-                "front_lock_percent": summary.front_lock_percent if summary else None,
-                "rear_lock_percent": summary.rear_lock_percent if summary else None,
-                "changes_from_previous": diff,
-            })
+            rows.append(
+                {
+                    "block": index,
+                    "laps": len(block_laps),
+                    "best_lap_s": min(lap.time for lap in block_laps),
+                    "mean_lap_s": round(
+                        statistics.fmean(lap.time for lap in block_laps), 3
+                    ),
+                    "top_speed": summary.top_speed if summary else None,
+                    "balance_slow": summary.balance_slow if summary else None,
+                    "balance_medium": summary.balance_medium if summary else None,
+                    "balance_fast": summary.balance_fast if summary else None,
+                    "wheel_spin_percent": (
+                        summary.wheel_spin_percent if summary else None
+                    ),
+                    "front_lock_percent": (
+                        summary.front_lock_percent if summary else None
+                    ),
+                    "rear_lock_percent": summary.rear_lock_percent if summary else None,
+                    "changes_from_previous": diff,
+                }
+            )
             previous_setup = block_setup
         return rows
+
+    def stint_turn_deltas(self) -> list[dict]:
+        """Compare turn-by-turn averages of the latest setup block against the previous block."""
+        blocks: list[tuple[SetupSliders | None, list[LapRecord]]] = []
+        for lap in self.laps:
+            if blocks and blocks[-1][0] == lap.setup:
+                blocks[-1][1].append(lap)
+            else:
+                blocks.append((lap.setup, [lap]))
+        if len(blocks) < 2:
+            return []
+        previous_turns = {
+            row["turn"]: row for row in average_views(blocks[-2][1], self.version).turns
+        }
+        current_turns = average_views(blocks[-1][1], self.version).turns
+        deltas: list[dict] = []
+        for row in current_turns:
+            prev = previous_turns.get(row["turn"])
+            if not prev:
+                continue
+
+            def diff(field: str, decimals: int = 2) -> float | None:
+                now_val, prev_val = row.get(field), prev.get(field)
+                if now_val is None or prev_val is None:
+                    return None
+                return round(now_val - prev_val, decimals)
+
+            deltas.append(
+                {
+                    "turn": row["turn"],
+                    "delta_time_through_s": diff("time_through_s", 3),
+                    "delta_apex_kmh": diff("apex_speed_kmh", 0),
+                    "delta_exit_kmh": diff("exit_speed_kmh", 0),
+                    "delta_entry_deg": diff("balance_entry", 1),
+                    "delta_exit_deg": diff("balance_exit", 1),
+                    "delta_wheel_spin_pct": diff("wheel_spin_percent", 0),
+                }
+            )
+        return deltas
 
     @computed_field
     @property
@@ -175,16 +255,30 @@ def average_views(laps: list[LapRecord], version: GameVersion | None = None) -> 
     summaries = [lap.summary for lap in laps]
 
     def mean(name: str) -> float | None:
-        known = [value for summary in summaries if (value := getattr(summary, name)) is not None]
+        known = [
+            value
+            for summary in summaries
+            if (value := getattr(summary, name)) is not None
+        ]
         return round(statistics.fmean(known), 2) if known else None
 
     def mean_of_wheels(name: str, decimals: int | None) -> list | None:
-        known = [value for summary in summaries if (value := getattr(summary, name)) is not None]
-        return [round(statistics.fmean(wheel), decimals) for wheel in zip(*known)] if known else None
+        known = [
+            value
+            for summary in summaries
+            if (value := getattr(summary, name)) is not None
+        ]
+        return (
+            [round(statistics.fmean(wheel), decimals) for wheel in zip(*known)]
+            if known
+            else None
+        )
 
     summary = TelemetrySummary(
         lap_times=[lap.time for lap in laps],
-        balance_slow=mean("balance_slow"), balance_medium=mean("balance_medium"), balance_fast=mean("balance_fast"),
+        balance_slow=mean("balance_slow"),
+        balance_medium=mean("balance_medium"),
+        balance_fast=mean("balance_fast"),
         wheel_spin_percent=round(mean("wheel_spin_percent"), 1),
         front_lock_percent=round(mean("front_lock_percent"), 1),
         rear_lock_percent=round(mean("rear_lock_percent"), 1),
@@ -192,4 +286,8 @@ def average_views(laps: list[LapRecord], version: GameVersion | None = None) -> 
         tyre_temperatures=mean_of_wheels("tyre_temperatures", None),
         tyre_wear_per_lap=mean_of_wheels("tyre_wear_per_lap", 2),
     )
-    return LapView(version=version, summary=summary, turns=average_laps([lap.turns for lap in laps if lap.turns] or [[]]))
+    return LapView(
+        version=version,
+        summary=summary,
+        turns=average_laps([lap.turns for lap in laps if lap.turns] or [[]]),
+    )

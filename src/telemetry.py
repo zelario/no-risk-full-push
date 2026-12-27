@@ -187,6 +187,9 @@ class LapTables(BaseModel):
     history: list[dict] = (
         []
     )  # compact summary of earlier setup blocks tried in this session
+    stint_deltas: list[dict] = (
+        []
+    )  # turn-by-turn deltas between the latest setup block and the previous one
 
 
 class TelemetryState(BaseModel):
@@ -778,6 +781,8 @@ class TelemetryReader:
             self.samples = [
                 sample for sample in self.samples if sample["distance"] < distance
             ]
+            if not self.samples:
+                self.clear_live_view()
             if self.track_length > 0:
                 cutoff_bucket = int(
                     min(max(distance / self.track_length, 0.0), 0.9999)
@@ -794,7 +799,7 @@ class TelemetryReader:
             self.ers_pending_clip_buckets = set()
             self.last_ers_sample_distance = distance
             self._race_dirty = True
-        if distance < 0:
+        if distance < 0 and self.is_race_session:
             # Cars starting on the grid sit behind the start/finish line (negative lap distance).
             self.lap_had_standing_start = True
         self.lap_number = lap_number
@@ -806,6 +811,17 @@ class TelemetryReader:
         )  # flying lap or on track
         if self.red_flag_active and not self.on_track:
             self.red_flag_stopped = True
+        if self.on_track and not self.samples:
+            early_tt_start = (
+                self.mode == "tt"
+                and self.track_length > 0
+                and distance < 0.05 * self.track_length
+            )
+            if distance < 0 or early_tt_start:
+                # Leaving the TT garage or spawning on a flying lap keeps the same lap_number,
+                # so clear unusable/pit flags inherited before the timed lap actually starts.
+                self.lap_is_usable = True
+                self.lap_had_pit = False
         if pit_status:
             self.lap_had_pit = True
         if not self.on_track:
@@ -1236,11 +1252,17 @@ class TelemetryReader:
         """Measure the last laps turn by turn. Before the first complete lap, use the turns driven so far."""
         laps, places = list(self.laps), self.place_turns(track_id)
         history = self.session.setup_history(self.setup) if self.session else []
+        stint_deltas = self.session.stint_turn_deltas() if self.session else []
         if not places:
             return None
         if not laps:
             return (
-                LapTables(turns=self.live.turns, segments=[], history=history)
+                LapTables(
+                    turns=self.live.turns,
+                    segments=[],
+                    history=history,
+                    stint_deltas=stint_deltas,
+                )
                 if (self.live.turns or history)
                 else None
             )
@@ -1256,6 +1278,7 @@ class TelemetryReader:
                 else []
             ),
             history=history,
+            stint_deltas=stint_deltas,
         )
 
     @staticmethod

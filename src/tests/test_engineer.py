@@ -504,6 +504,114 @@ class EngineerTest(ApiTestCase):
         )
         self.assertIn("T1: 75%", highlights["high_wheel_spin"])
 
+    def test_exact_target_value_is_snapped_and_falls_back_when_wrong_direction(self):
+        fake = FakeGemini(
+            {
+                "reply": "Drop front ARB to 12 and rear wing to 41.",
+                "changes": [
+                    {
+                        "slider": "front_arb",
+                        "direction": "lower",
+                        "size": "small",
+                        "target_value": 12.2,
+                        "reason": "keep front ARB below rear ARB",
+                    },
+                    {
+                        "slider": "rear_wing",
+                        "direction": "lower",
+                        "size": "medium",
+                        "target_value": 50,  # wrong direction -> falls back to move_slider
+                        "reason": "balance high-speed aero",
+                    },
+                ],
+            }
+        )
+        self.setup_values |= {"front_arb": 18, "rear_wing": 46}
+        answer = self.ask(fake, "Understeer in medium corners").json()
+        by_slider = {item["slider"]: item for item in answer["changes"]}
+        self.assertEqual(by_slider["front_arb"]["value"], 12.0)
+        self.assertEqual(by_slider["front_arb"]["size"], "large")
+        self.assertEqual(
+            by_slider["rear_wing"]["value"],
+            move_slider("rear_wing", 46, -1, "medium"),
+        )
+
+    def test_deep_mode_uses_deep_model_first_and_falls_back_to_flash(self):
+        engineer.rate_limited_models.clear()
+        seen_models: list[str] = []
+
+        def generate_content(model, **kwargs):
+            seen_models.append(model)
+            if model == engineer.DEFAULT_DEEP_MODEL:
+                raise errors.APIError(
+                    429,
+                    {
+                        "error": {
+                            "message": "Quota exceeded",
+                            "status": "RESOURCE_EXHAUSTED",
+                        }
+                    },
+                )
+            return SimpleNamespace(text='{"reply": "Deep fallback ok.", "changes": []}')
+
+        fake = SimpleNamespace(
+            models=SimpleNamespace(generate_content=generate_content)
+        )
+        with patch.object(engineer, "create_client", return_value=fake):
+            answer = self.client.post(
+                "/api/engineer",
+                json={
+                    **CONDITIONS,
+                    "setup": self.setup_values,
+                    "messages": [{"role": "driver", "text": "Review my stint"}],
+                    "depth": "deep",
+                },
+            )
+        self.assertEqual(answer.status_code, 200)
+        self.assertEqual(
+            seen_models,
+            [engineer.DEFAULT_DEEP_MODEL, engineer.DEFAULT_MODEL],
+        )
+        engineer.rate_limited_models.clear()
+
+    def test_agent_context_and_suggestions_endpoints(self):
+        main.agent_suggestions = None
+        ctx = self.client.get("/api/agent/context")
+        self.assertEqual(ctx.status_code, 200)
+        body = ctx.json()
+        self.assertIn("current_setup", body)
+        self.assertIn("reference_setups", body)
+        self.assertIsNone(body["active_suggestions"])
+
+        pushed = self.client.post(
+            "/api/agent/suggestions",
+            json={
+                "version": "f1_26",
+                "track_id": "bahrain",
+                "note": "Round 1",
+                "changes": [
+                    {"slider": "front_arb", "value": 12.4, "reason": "front bite"},
+                    {
+                        "slider": "front_camber",
+                        "value": -4.0,
+                        "reason": "clamped to -3.5",
+                    },
+                    {"slider": "front_arb", "value": 10.0, "reason": "deduplicated"},
+                ],
+            },
+        )
+        self.assertEqual(pushed.status_code, 200)
+        state = pushed.json()
+        self.assertGreaterEqual(state["suggestion_id"], 1)
+        by_slider = {item["slider"]: item["value"] for item in state["changes"]}
+        self.assertEqual(by_slider, {"front_arb": 10.0, "front_camber": -3.5})
+
+        cleared = self.client.delete("/api/agent/suggestions")
+        self.assertEqual(cleared.status_code, 200)
+        self.assertIsNone(
+            self.client.get("/api/agent/context").json()["active_suggestions"]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

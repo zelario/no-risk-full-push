@@ -33,7 +33,7 @@
 
 ### Option 1: Standalone Windows `.exe` (no Python required)
 
-1. Download and extract `NoRiskFullPush-v1.1.0-win64.zip` from [GitHub Releases](https://github.com/zelario/no-risk-full-push/releases/latest).
+1. Download and extract `NoRiskFullPush-v1.1.1-win64.zip` from [GitHub Releases](https://github.com/zelario/no-risk-full-push/releases/latest).
 2. *(Optional)* To use the AI Race Engineer and Voice Radio, get a free [Gemini API key](https://aistudio.google.com/apikey), copy `.env.example` to `.env` next to `NoRiskFullPush.exe`, and add your key:
    ```env
    GEMINI_API_KEY=your_api_key_here

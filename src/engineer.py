@@ -18,22 +18,26 @@ from src.interpolator import choose_best_setup, weigh_setups
 from src.lap_analysis import NEUTRAL_BALANCE_DEGREES, neutral_offset
 from src.models import (
     CHANGE_SIZES,
+    CHANGE_STEPS,
     SLIDERS,
     InterpolationBaseline,
     SetupSliders,
     TrackProfile,
     move_slider,
+    snap_slider,
 )
 from src.race_analysis import RaceState
 from src.sessions import TelemetrySummary
 from src.telemetry import LapTables
 
 DEFAULT_MODEL = "gemini-3.8-flash"
+DEFAULT_DEEP_MODEL = "gemini-2.5-pro"
 MID_FALLBACK_MODEL = "gemini-3.5-flash"
 FALLBACK_MODEL = "gemini-3.5-flash-lite"
-TIMEOUT_MILLISECONDS = 60_000
+TIMEOUT_MILLISECONDS = 90_000
 KEY_CHECK_MILLISECONDS = 5_000
 KeyState = Literal["valid", "missing", "invalid", "unverified", "quota_exhausted"]
+EngineerDepth = Literal["fast", "deep"]
 MAXIMUM_CHANGES = 4
 MAX_AUTO_TURNS = 8
 FENCE_PATTERN = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
@@ -68,7 +72,7 @@ WET_KEYWORDS = ("wet", "rain", "inter", "intermediate", "chuva", "molhad")
 Answer = TypeVar("Answer", bound=BaseModel)
 
 INSTRUCTIONS = f"""You are the race engineer of a driver playing EA Sports F1 on PC.
-Always answer in English, whatever language the driver uses, in at most four short sentences, without em dashes.
+Always answer in English, whatever language the driver uses, in at most six concise sentences, without em dashes.
 Use the names the game shows when you mention a slider, never the field names.
 
 Rules:
@@ -76,10 +80,11 @@ Rules:
   the telemetry, when there is any. Never use knowledge from another game version.
 - Propose at most {MAXIMUM_CHANGES} changes, the most effective first. Propose none when the
   driver only asks a question or when the cause is not the setup (driving, battery, tyres).
-- For each change give the direction (higher or lower number on the slider), the size and one short reason that
-  also says why that size. The app turns the size into steps, using how much real setups differ, and shows them
-  next to the slider. You do not know the final number, so never mention steps or values in the reply.
-  Remember that a camber closer to zero is a higher number.
+- For each change give the direction (higher or lower number on the slider), the size, an optional exact
+  `target_value` within `slider_limits_min_max_step`, and one short reason that also explains why that move
+  fits the current setup ratios (for example keeping Front ARB below Rear ARB or choosing a clean wing split).
+  If you omit `target_value`, the app turns the size into steps automatically. Remember that a camber closer
+  to zero is a higher number.
 - Never propose `higher` for any slider in `sliders_at_max_cannot_go_higher` or `lower` for any slider in
   `sliders_at_min_cannot_go_lower`, and never tell the driver to move a slider that is already at its limit.
   Always pick another slider that still has room to move.
@@ -140,8 +145,10 @@ Rules:
     high spread points to inconsistent driving (cite their own best pass details), while low spread with poor balance
     points to setup.
 - The fastest pass is only the best of this driver, not the ideal line. Never present it as what fast drivers do.
-- Check earlier setups tried in this session (lap times, top_speed, balance, locking, wheel_spin) so you see what
-  worked and do not repeat or contradict changes the driver already tested.
+- Check earlier setups tried in this session (lap times, top_speed, balance, locking, wheel_spin) AND
+  `Turn changes vs previous setup block` when present so you see empirically what each round helped or hurt
+  and do not repeat or contradict changes that already failed (for example, in F1 26 if lowering wings gave
+  0 to 1 km/h extra top speed and hurt corner times, bring wing back up instead of trimming further).
 - Know when the setup is already in a good window and STOP proposing changes (`changes: []`):
   - If the driver says the car feels good or asks whether to keep tuning, AND the overall balance across slow,
     medium, and fast corners is within about 1.0 degree of neutral, wheel spin and front locking are low
@@ -212,11 +219,12 @@ class ChatMessage(BaseModel):
 
 
 class ProposedChange(BaseModel):
-    """What the agent decides. The code turns it into a slider value."""
+    """What the agent decides. Exact target_value is validated and snapped; otherwise size decides the step."""
 
     slider: Literal[tuple(SLIDERS)]
     direction: Literal["higher", "lower"]
     size: Literal[CHANGE_SIZES]
+    target_value: float | None = None
     reason: str
 
 
@@ -247,6 +255,10 @@ def has_api_key() -> bool:
 
 def get_model() -> str:
     return os.getenv("GEMINI_MODEL", DEFAULT_MODEL)
+
+
+def get_deep_model() -> str:
+    return os.getenv("GEMINI_DEEP_MODEL", DEFAULT_DEEP_MODEL)
 
 
 def create_client(timeout: int = TIMEOUT_MILLISECONDS) -> genai.Client:
@@ -605,6 +617,31 @@ def build_context(
         )
     if lap_tables and lap_tables.history:
         parts["Earlier setups tried in this session"] = write_table(lap_tables.history)
+    if lap_tables and lap_tables.stint_deltas:
+        delta_rows = [
+            row
+            for row in lap_tables.stint_deltas
+            if selected_turns is None or row["turn"] in selected_turns
+        ]
+        if delta_rows:
+            parts["Turn changes vs previous setup block"] = write_table(delta_rows)
+    own_setups = sorted(
+        (
+            setup_row
+            for setup_row in load_setups(baseline.version)
+            if (setup_row.track_id, setup_row.mode, setup_row.weather)
+            == (track.track_id, baseline.mode, baseline.weather)
+        ),
+        key=lambda setup_row: setup_row.lap_time_sec or float("inf"),
+    )[:4]
+    if own_setups:
+        parts["Top real setups for this track"] = write_table(
+            [
+                {"lap": row.lap_time_display}
+                | {name: getattr(row, name) for name in SLIDERS}
+                for row in own_setups
+            ]
+        )
     parts["Situation"] = json.dumps(facts, ensure_ascii=False)
     return "\n\n".join(f"{title}:\n{content}" for title, content in parts.items())
 
@@ -872,24 +909,40 @@ def build_race_context(
     return "\n\n".join(f"{title}:\n{content}" for title, content in parts.items())
 
 
+def _infer_change_size(slider: str, current: float, target: float) -> str:
+    """Classify an explicit target_value into small/medium/large based on real setup step sizes."""
+    step = SLIDERS[slider][2]
+    moved_steps = abs(target - current) / step if step else 0.0
+    small_steps, medium_steps, _ = CHANGE_STEPS[slider]
+    if moved_steps <= small_steps:
+        return "small"
+    if moved_steps <= medium_steps:
+        return "medium"
+    return "large"
+
+
 def calculate_changes(
     changes: list[ProposedChange], setup: SetupSliders
 ) -> list[SliderChange]:
-    """Turn sizes into values inside the game limits, and drop repeated or useless changes."""
+    """Turn target_value or sizes into values inside the game limits, and drop repeated or useless changes."""
     valid = {}
     for change in changes:
         current = getattr(setup, change.slider)
-        value = move_slider(
-            change.slider,
-            current,
-            1 if change.direction == "higher" else -1,
-            change.size,
-        )
+        sign = 1 if change.direction == "higher" else -1
+        size = change.size
+        value: float | None = None
+        if change.target_value is not None:
+            snapped = snap_slider(change.slider, change.target_value)
+            if (snapped - current) * sign > 0:
+                value = snapped
+                size = _infer_change_size(change.slider, current, snapped)
+        if value is None:
+            value = move_slider(change.slider, current, sign, change.size)
         if value != current and change.slider not in valid:
             valid[change.slider] = SliderChange(
                 slider=change.slider,
                 value=value,
-                size=change.size,
+                size=size,
                 reason=change.reason,
             )
     return list(valid.values())[:MAXIMUM_CHANGES]
@@ -923,7 +976,13 @@ def parse_answer(raw_text: str | None, answer_type: type[Answer]) -> Answer:
                     and item.get("size") in CHANGE_SIZES
                     and isinstance(item.get("reason"), str)
                 ):
-                    valid_changes.append(item)
+                    cleaned_item = dict(item)
+                    raw_target = cleaned_item.get("target_value")
+                    if raw_target is not None and not isinstance(
+                        raw_target, (int, float)
+                    ):
+                        cleaned_item["target_value"] = None
+                    valid_changes.append(cleaned_item)
         payload = {"reply": reply_text, "changes": valid_changes}
     elif answer_type is RaceEngineerAnswer and isinstance(payload, dict):
         reply_text = str(payload.get("reply") or "").strip()
@@ -933,10 +992,15 @@ def parse_answer(raw_text: str | None, answer_type: type[Answer]) -> Answer:
     return answer_type.model_validate(payload)
 
 
-def _model_candidates() -> list[str]:
+def _model_candidates(depth: EngineerDepth = "fast") -> list[str]:
     primary = get_model()
+    ordered = (
+        (get_deep_model(), primary, MID_FALLBACK_MODEL, FALLBACK_MODEL)
+        if depth == "deep"
+        else (primary, MID_FALLBACK_MODEL, FALLBACK_MODEL)
+    )
     chain: list[str] = []
-    for model in (primary, MID_FALLBACK_MODEL, FALLBACK_MODEL):
+    for model in ordered:
         if model not in chain:
             chain.append(model)
     available = [model for model in chain if model not in rate_limited_models]
@@ -944,13 +1008,23 @@ def _model_candidates() -> list[str]:
 
 
 def _build_config(
-    instructions: str, answer_type: type[Answer], model: str
+    instructions: str,
+    answer_type: type[Answer],
+    model: str,
+    depth: EngineerDepth = "fast",
 ) -> types.GenerateContentConfig:
-    thinking = (
-        types.ThinkingConfig(thinking_level="MINIMAL")
-        if model in (DEFAULT_MODEL, MID_FALLBACK_MODEL)
-        else None
-    )
+    if depth == "deep":
+        thinking = (
+            types.ThinkingConfig(thinking_level="MEDIUM")
+            if model.startswith(("gemini-3", "gemini-4"))
+            else None
+        )
+    else:
+        thinking = (
+            types.ThinkingConfig(thinking_level="MINIMAL")
+            if model in (DEFAULT_MODEL, MID_FALLBACK_MODEL)
+            else None
+        )
     return types.GenerateContentConfig(
         system_instruction=instructions,
         response_mime_type="application/json",
@@ -964,6 +1038,7 @@ def ask_gemini(
     messages: list[ChatMessage],
     answer_type: type[Answer],
     client: genai.Client | None = None,
+    depth: EngineerDepth = "fast",
 ) -> Answer:
     """Send a conversation to Gemini with automatic fallback across the model chain."""
     global quota_exhausted
@@ -975,10 +1050,10 @@ def ask_gemini(
         )
         for message in messages
     ]
-    candidates = _model_candidates()
+    candidates = _model_candidates(depth)
     all_rate_limited = True
     for index, model in enumerate(candidates):
-        config = _build_config(instructions, answer_type, model)
+        config = _build_config(instructions, answer_type, model, depth)
         has_fallback = index + 1 < len(candidates)
         for attempt in range(2):
             try:
@@ -1023,17 +1098,20 @@ def ask_engineer(
     lap_tables: LapTables | None = None,
     client: genai.Client | None = None,
     race_state: RaceState | None = None,
+    depth: EngineerDepth = "fast",
 ) -> EngineerReply:
     if race_state is not None:
         instructions = (
             f"{build_race_instructions(baseline.version)}\n\n"
             f"{build_race_context(track, baseline, setup, telemetry, lap_tables, race_state, messages)}"
         )
-        race_reply = ask_gemini(instructions, messages, RaceEngineerAnswer, client)
+        race_reply = ask_gemini(
+            instructions, messages, RaceEngineerAnswer, client, depth="fast"
+        )
         return EngineerReply(reply=race_reply.reply, changes=[])
 
     instructions = f"{INSTRUCTIONS}\n\n{build_context(track, baseline, setup, telemetry, lap_tables, messages)}"
-    reply = ask_gemini(instructions, messages, EngineerAnswer, client)
+    reply = ask_gemini(instructions, messages, EngineerAnswer, client, depth=depth)
     changes = calculate_changes(reply.changes, setup)
     if reply.changes and not changes:
         blocked = ", ".join(dict.fromkeys(change.slider for change in reply.changes))
@@ -1048,6 +1126,8 @@ def ask_engineer(
                 ),
             ),
         ]
-        reply = ask_gemini(instructions, retry_messages, EngineerAnswer, client)
+        reply = ask_gemini(
+            instructions, retry_messages, EngineerAnswer, client, depth=depth
+        )
         changes = calculate_changes(reply.changes, setup)
     return EngineerReply(reply=reply.reply, changes=changes)

@@ -13,6 +13,7 @@ import {
   askEngineer,
   toggleRadioRecording,
   type Change,
+  type EngineerDepth,
   type RadioState,
 } from "../api";
 import {
@@ -71,6 +72,7 @@ export type EngineerHandle = {
 type Props = {
   ref: Ref<EngineerHandle>;
   isRace?: boolean;
+  depth?: EngineerDepth;
   trackNotes: string;
   conditions: Conditions;
   sliders: Sliders;
@@ -85,6 +87,7 @@ export const Engineer = memo(function Engineer(props: Props) {
   const {
     ref,
     isRace = false,
+    depth = "fast",
     trackNotes,
     conditions,
     sliders,
@@ -189,7 +192,13 @@ export const Engineer = memo(function Engineer(props: Props) {
             .join("")
         ).slice(0, 2000),
       }));
-      const reply = await askEngineer(conditions, sliders, sent, useTelemetry);
+      const reply = await askEngineer(
+        conditions,
+        sliders,
+        sent,
+        useTelemetry,
+        depth,
+      );
       const changes = reply.changes.map((change) => ({
         ...change,
         from: sliders[change.slider],

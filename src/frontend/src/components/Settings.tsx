@@ -12,6 +12,7 @@ import {
   getRadio,
   saveRadioSettings,
   type AudioDevice,
+  type EngineerDepth,
   type EngineerKey,
   type RadioSettings,
 } from "../api";
@@ -44,6 +45,8 @@ type Props = {
   engineerKey: EngineerKey;
   engineerOn: boolean;
   onEngineer: (on: boolean) => void;
+  engineerDepth: EngineerDepth;
+  onEngineerDepth: (depth: EngineerDepth) => void;
   teamKey: string | null;
   teamColor: string | null;
 };
@@ -53,6 +56,8 @@ export function Settings({
   engineerKey,
   engineerOn,
   onEngineer,
+  engineerDepth,
+  onEngineerDepth,
   teamKey,
   teamColor,
 }: Props) {
@@ -202,6 +207,16 @@ export function Settings({
           disabled={!!keyProblem}
           onChange={() => onEngineer(!engineerOn)}
         />
+        {!keyProblem && engineerOn && (
+          <Switch
+            label="Deep setup thinking"
+            note="Uses Gemini Pro for setup chat (slower, deeper)"
+            checked={engineerDepth === "deep"}
+            onChange={() =>
+              onEngineerDepth(engineerDepth === "deep" ? "fast" : "deep")
+            }
+          />
+        )}
         {radio && (
           <div className="radio-settings">
             <Switch

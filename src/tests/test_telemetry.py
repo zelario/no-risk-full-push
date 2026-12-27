@@ -1353,6 +1353,62 @@ class ReaderTest(unittest.TestCase):
         self.reader.read_packet(setup(front_wing=41))
         self.assertFalse(self.reader.lap_is_usable)
 
+    def test_tt_garage_or_pre_line_status_does_not_drop_first_lap(self):
+        def lap_with_status(
+            number: int,
+            distance: float,
+            pit_status: int = 0,
+            driver_status: int = 1,
+            last_ms: int = 0,
+        ) -> bytes:
+            values = (
+                [last_ms, round(max(distance, 0) * 20)]
+                + [0, 0, 0, 0, 0, 0, 0, 0]
+                + [distance, 0.0, 0.0]
+                + [1, number, pit_status]
+                + [0] * 9
+                + [driver_status, 2]
+                + [0] * 6
+            )
+            return make_packet(
+                2026,
+                2,
+                for_player(2026, LAP_DATA.pack(*values[:33]), LAP_DATA.size) + b"\0\0",
+            )
+
+        self.reader.read_packet(
+            session(
+                packet_format=2026,
+                session_type=18,
+                track=3,
+                length=5412,
+                formula=13,
+                uid=1,
+            )
+        )
+        # In the TT garage before clicking Flying Lap: lap_number is already 1, on_track is False.
+        self.reader.read_packet(lap_with_status(1, 120, pit_status=2, driver_status=0))
+        self.assertFalse(self.reader.lap_is_usable)
+
+        # Spawn on the flying lap approach before the line, then drive Lap 1 cleanly.
+        self.reader.read_packet(lap_with_status(1, -250, pit_status=0, driver_status=1))
+        self.assertTrue(self.reader.lap_is_usable)
+        for distance in range(0, 5400, 150):
+            self.reader.read_packet(
+                lap_with_status(1, distance, pit_status=0, driver_status=1)
+            )
+            self.reader.read_packet(motion(4.0, 3.0))
+            self.reader.read_packet(
+                car_telemetry(200, 0.8, 0.2, 0.0, packet_format=2026)
+            )
+        self.reader.read_packet(
+            lap_with_status(2, 10, pit_status=0, driver_status=1, last_ms=90450)
+        )
+        self.assertEqual(len(self.reader.session.laps), 1)
+        self.assertEqual(self.reader.session.laps[0].lap_number, 1)
+        self.assertAlmostEqual(self.reader.session.laps[0].time, 90.45, places=2)
+        self.assertTrue(self.reader.session.laps[0].is_clean)
+
 
 if __name__ == "__main__":
     unittest.main()

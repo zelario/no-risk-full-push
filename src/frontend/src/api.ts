@@ -44,6 +44,19 @@ export type Change = {
   size: "small" | "medium" | "large";
   reason: string;
 };
+export type EngineerDepth = "fast" | "deep";
+export type AgentSuggestionItem = {
+  slider: SliderName;
+  value: number;
+  reason: string;
+};
+export type AgentSuggestions = {
+  suggestion_id: number;
+  version: Version;
+  track_id: string;
+  changes: AgentSuggestionItem[];
+  note: string;
+};
 export type EngineerReply = { reply: string; changes: Change[] };
 export type TelemetrySummary = {
   lap_times: number[];
@@ -244,6 +257,7 @@ export type Telemetry = {
   team_color?: string | null;
   race?: RaceState | null;
   radio?: RadioState;
+  agent_suggestions?: AgentSuggestions | null;
 };
 
 /** The message is the code sent by the server, such as "rate_limited", or "offline". */
@@ -334,13 +348,20 @@ export const askEngineer = (
   setup: Sliders,
   messages: ChatMessage[],
   useTelemetry: boolean,
+  depth: EngineerDepth = "fast",
 ) =>
   request<EngineerReply>("/api/engineer", {
     ...conditions,
     setup,
     messages,
     use_telemetry: useTelemetry,
+    depth,
   });
+
+export async function clearAgentSuggestions(): Promise<void> {
+  const response = await fetch("/api/agent/suggestions", { method: "DELETE" });
+  if (!response.ok) throw new ApiError("failed");
+}
 
 export const getRadio = () => request<RadioConfig>("/api/radio");
 export async function saveRadioSettings(
